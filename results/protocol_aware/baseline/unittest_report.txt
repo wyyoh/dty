@@ -1,0 +1,50 @@
+test_ablation_comparison_dataframe (tests.test_baselines.TestAblationBaselines.test_ablation_comparison_dataframe)
+The comparison should return ACFE plus three ablation rows. ... ok
+test_single_ablation_output_schema (tests.test_baselines.TestAblationBaselines.test_single_ablation_output_schema)
+Each ablation helper should return the required common fields. ... ok
+test_horizontal_comparison_dataframe (tests.test_baselines.TestHorizontalBaselines.test_horizontal_comparison_dataframe)
+Horizontal comparison should return FCST, TTT, QST, and ACFE. ... ok
+test_transport_baseline_output_schema (tests.test_baselines.TestHorizontalBaselines.test_transport_baseline_output_schema)
+FCST, TTT, and QST should expose the same core fields. ... ok
+test_all_modes_round_trip (tests.test_crypto_adapter.TestFragmentProtection.test_all_modes_round_trip) ... ok
+test_authenticated_modes_reject_aad_tamper (tests.test_crypto_adapter.TestFragmentProtection.test_authenticated_modes_reject_aad_tamper) ... ok
+test_authenticated_modes_reject_ciphertext_tamper (tests.test_crypto_adapter.TestFragmentProtection.test_authenticated_modes_reject_ciphertext_tamper) ... ok
+test_non_sm4_backend_is_rejected (tests.test_crypto_adapter.TestFragmentProtection.test_non_sm4_backend_is_rejected) ... ok
+test_rfc8998_vector (tests.test_crypto_adapter.TestSM4GCMKnownAnswer.test_rfc8998_vector) ... ok
+test_invalid_level (tests.test_models.TestCompressionModel.test_invalid_level)
+Unsupported compression levels should fail explicitly. ... ok
+test_level_outputs (tests.test_models.TestCompressionModel.test_level_outputs)
+Each configured compression level should return expected values. ... ok
+test_load_measured_corpus_profile (tests.test_models.TestCompressionModel.test_load_measured_corpus_profile) ... ok
+test_invalid_mode (tests.test_models.TestEncryptionModel.test_invalid_mode)
+Unsupported encryption modes should fail explicitly. ... ok
+test_level_three_compliance (tests.test_models.TestEncryptionModel.test_level_three_compliance)
+Level 3 requirements should reject non-authenticated lower-level modes. ... ok
+test_mode_outputs (tests.test_models.TestEncryptionModel.test_mode_outputs)
+Each configured encryption mode should expose expected level and cost. ... ok
+test_per_fragment_overhead_couples_fragmentation (tests.test_models.TestEncryptionModel.test_per_fragment_overhead_couples_fragmentation) ... ok
+test_fragmentation_output (tests.test_models.TestFragmentationModel.test_fragmentation_output)
+A 100 KB payload with 16 KB fragments should produce seven fragments. ... ok
+test_invalid_fragment_size (tests.test_models.TestFragmentationModel.test_invalid_fragment_size)
+Unsupported fragment sizes should fail explicitly. ... ok
+test_delivery_constraint_excludes_low_success_candidates (tests.test_optimizer.TestACFEOptimizer.test_delivery_constraint_excludes_low_success_candidates) ... ok
+test_optimize_returns_best_and_all_candidates (tests.test_optimizer.TestACFEOptimizer.test_optimize_returns_best_and_all_candidates)
+The Route-B space should prune non-AEAD modes before cost evaluation. ... ok
+test_fixed_profile_is_declared_before_evaluation (tests.test_route_b_baselines.TestRouteBBaselines.test_fixed_profile_is_declared_before_evaluation) ... ok
+test_global_search_is_no_slower_than_one_pass_sequential (tests.test_route_b_baselines.TestRouteBBaselines.test_global_search_is_no_slower_than_one_pass_sequential) ... ok
+test_heldout_static_returns_a_feasible_tuple (tests.test_route_b_baselines.TestRouteBBaselines.test_heldout_static_returns_a_feasible_tuple) ... ok
+test_calculate_retransmission_overhead (tests.test_transmission_metrics.TestMetrics.test_calculate_retransmission_overhead)
+Retransmission overhead should use expected lost fragments. ... ok
+test_calculate_security_compliance (tests.test_transmission_metrics.TestMetrics.test_calculate_security_compliance)
+Security compliance should compare selected and required levels. ... ok
+test_calculate_throughput (tests.test_transmission_metrics.TestMetrics.test_calculate_throughput)
+Throughput should be original file bits divided by total time. ... ok
+test_delay_breakdown_formula (tests.test_transmission_metrics.TestTransmissionModel.test_delay_breakdown_formula)
+TransmissionModel should implement T_total component summation. ... ok
+test_larger_wire_fragment_has_higher_effective_loss (tests.test_transmission_metrics.TestTransmissionModel.test_larger_wire_fragment_has_higher_effective_loss) ... ok
+test_reliable_stream_semantics_are_not_silently_accepted (tests.test_transmission_metrics.TestTransmissionModel.test_reliable_stream_semantics_are_not_silently_accepted) ... ok
+
+----------------------------------------------------------------------
+Ran 29 tests in 1.121s
+
+OK

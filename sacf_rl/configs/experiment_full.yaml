@@ -1,0 +1,17 @@
+schema_version: 1
+run_id: auto
+seed: 20260729
+repetitions: 8
+superblock_size: 4194304
+file_sizes_mib: [1, 10, 100]
+data_types: [compressible, mixed, incompressible]
+network_profiles: [stable_good, stable_weak, bandwidth_drop, rtt_spike, burst_loss, recovery, mixed_mobile]
+methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, Shadow, Guarded, Oracle]
+surrogate: true
+real_protocols:
+  enabled: true
+  methods: [FCST, TTT, ACFE, BDP]
+  transports: [tls, quic]
+  file_sizes_mib: [1, 10, 100]
+  data_types: [compressible, mixed, incompressible]
+

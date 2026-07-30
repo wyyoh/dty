@@ -1,0 +1,2 @@
+protocol,run_id,sequence,payload_bytes,send_ns,ack_ns,fragment_rtt_ms,inflight_after_send,inflight_after_ack
+quic_v1_tls13,acfe_i1_quic_p0_Sequential-CFE_r08,0,1273291,20539920354169,20545247069634,5326.715465,1,0

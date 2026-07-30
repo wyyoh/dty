@@ -1,0 +1,44 @@
+{
+  "schema_version": "paft-baseline-scope-1.0",
+  "code_paths": [
+    "requirements.txt",
+    "src",
+    "tests",
+    "config",
+    "experiments",
+    "real_network_test"
+  ],
+  "evidence_paths": [
+    "results/compression_corpus_calibration",
+    "results/route_b/calibration_protocol_final",
+    "results/route_b/experiments_protocol_final",
+    "results/real_protocol"
+  ],
+  "excluded_names": [
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache"
+  ],
+  "excluded_suffixes": [
+    ".pyc",
+    ".pyo"
+  ],
+  "excluded_path_prefixes": [
+    "config/protocol_aware",
+    "experiments/protocol_aware",
+    "src/paft",
+    "tests/test_paft_telemetry.py"
+  ],
+  "test_command": [
+    "-m",
+    "unittest",
+    "tests.test_baselines",
+    "tests.test_crypto_adapter",
+    "tests.test_models",
+    "tests.test_optimizer",
+    "tests.test_route_b_baselines",
+    "tests.test_transmission_metrics",
+    "-v"
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "method": "stratified percentile bootstrap of OLS slope",
+  "replicates": 10000,
+  "seed": 20260710,
+  "mu_bootstrap_mean_seconds_per_fragment": 8.728852375885279e-08,
+  "mu_ci95_lower_seconds_per_fragment": 7.97057405618964e-08,
+  "mu_ci95_upper_seconds_per_fragment": 9.558993127499756e-08,
+  "raw_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_final\\recovery_calibration_raw.csv",
+  "raw_file_sha256": "d5a4313a699a0a485c0b892f8ee3d3e8b1b9481ef075f3a7f6598c278ad0abae"
+}

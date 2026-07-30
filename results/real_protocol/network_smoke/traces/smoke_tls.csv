@@ -1,0 +1,5 @@
+protocol,run_id,sequence,payload_bytes,send_ns,ack_ns,fragment_rtt_ms,inflight_after_send,inflight_after_ack
+tcp_tls13,smoke_tls,0,65536,1960319214440,1960473629985,154.415545,1,3
+tcp_tls13,smoke_tls,1,65536,1960319326463,1960525035241,205.708778,2,2
+tcp_tls13,smoke_tls,2,65536,1960319393486,1960532116804,212.723318,3,1
+tcp_tls13,smoke_tls,3,65536,1960319453346,1960577195628,257.742282,4,0

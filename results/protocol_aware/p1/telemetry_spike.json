@@ -1,0 +1,61 @@
+{
+  "app_ack": {
+    "input": "results\\real_protocol\\acfe_full_stack_final\\traces\\acfe_i1_quic_p10_FixedProfile_r09.csv",
+    "observation": {
+      "app_feedback_delay_ms": 7030.2723933361885,
+      "app_feedback_jitter_ms": 1354.5042157666696,
+      "burst_score": 0.0,
+      "bytes_in_flight": 0,
+      "cwnd_bytes": null,
+      "delivery_rate_mbps": 0.35950907480406885,
+      "loss_event_rate_hz": 0.0,
+      "metadata": {
+        "acked_events_in_window": 15,
+        "delay_semantics": "application_send_to_application_ack",
+        "inflight_fragments": 0,
+        "outcomes_in_window": 15
+      },
+      "monotonic_ns": 24681280605070,
+      "protocol": "quic_v1_tls13",
+      "remaining_bytes": 0,
+      "retransmissions": 0,
+      "rttvar_ms": null,
+      "source": "application_ack",
+      "srtt_ms": null
+    },
+    "status": "validated"
+  },
+  "created_utc": "2026-07-29T07:59:37.069550+00:00",
+  "quic_qlog": {
+    "input": "results\\real_protocol\\network\\qlog\\representative_quic_deff4\\e9f019d580bb5333.qlog",
+    "observation": {
+      "app_feedback_delay_ms": null,
+      "app_feedback_jitter_ms": null,
+      "burst_score": 2.2808137943618282e-05,
+      "bytes_in_flight": 0,
+      "cwnd_bytes": 9061,
+      "delivery_rate_mbps": null,
+      "loss_event_rate_hz": 3.986324434981016,
+      "metadata": {
+        "elapsed_qlog_seconds": 44.65266259765625,
+        "packet_loss_events": 178,
+        "qlog_events": 43844
+      },
+      "monotonic_ns": 526753218000000,
+      "protocol": "quic_v1_tls13",
+      "remaining_bytes": 0,
+      "retransmissions": 178,
+      "rttvar_ms": 0.4495256873944585,
+      "source": "quic_qlog",
+      "srtt_ms": 51.00282841280579
+    },
+    "status": "validated"
+  },
+  "schema_version": "paft-telemetry-spike-1.0",
+  "tcp_info": {
+    "next_check": "Run a live TLS transfer inside the Linux netns container.",
+    "platform": "win32",
+    "socket_has_tcp_info": false,
+    "status": "requires_linux_runtime"
+  }
+}

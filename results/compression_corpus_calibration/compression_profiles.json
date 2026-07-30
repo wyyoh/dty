@@ -1,0 +1,178 @@
+{
+  "created_at_utc": "2026-07-12T07:23:31.700706+00:00",
+  "seed": 20260712,
+  "repetitions": 30,
+  "warmups": 3,
+  "raw_observations": 960,
+  "profiles": {
+    "text": {
+      "file_name": "README.md",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.5186428038777032,
+          "compression_cost_per_MiB": 0.08007023296047726
+        },
+        "2": {
+          "compression_ratio": 0.5026099925428784,
+          "compression_cost_per_MiB": 0.08096945920954512
+        },
+        "3": {
+          "compression_ratio": 0.5026099925428784,
+          "compression_cost_per_MiB": 0.07653197315436241
+        }
+      }
+    },
+    "source": {
+      "file_name": "main.tex",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.42568999345977765,
+          "compression_cost_per_MiB": 0.024501977323741007
+        },
+        "2": {
+          "compression_ratio": 0.3862916939175932,
+          "compression_cost_per_MiB": 0.05054698669457161
+        },
+        "3": {
+          "compression_ratio": 0.3857423152387181,
+          "compression_cost_per_MiB": 0.05266059770307391
+        }
+      }
+    },
+    "synthetic_binary": {
+      "file_name": "test_1MB.bin",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.3073263168334961,
+          "compression_cost_per_MiB": 0.01420685
+        },
+        "2": {
+          "compression_ratio": 0.3036537170410156,
+          "compression_cost_per_MiB": 0.018143100000000002
+        },
+        "3": {
+          "compression_ratio": 0.3036537170410156,
+          "compression_cost_per_MiB": 0.018474249999999998
+        }
+      }
+    },
+    "office": {
+      "file_name": "弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.8765825713797267,
+          "compression_cost_per_MiB": 0.04445871901720779
+        },
+        "2": {
+          "compression_ratio": 0.8889447854497622,
+          "compression_cost_per_MiB": 0.055978733568316674
+        },
+        "3": {
+          "compression_ratio": 0.8883001601763137,
+          "compression_cost_per_MiB": 0.09230980483664956
+        }
+      }
+    },
+    "pdf": {
+      "file_name": "main.pdf",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.8868458405419964,
+          "compression_cost_per_MiB": 0.043757562944953844
+        },
+        "2": {
+          "compression_ratio": 0.898498935445531,
+          "compression_cost_per_MiB": 0.053897280402222025
+        },
+        "3": {
+          "compression_ratio": 0.8982794690623656,
+          "compression_cost_per_MiB": 0.06704688208270748
+        }
+      }
+    },
+    "image": {
+      "file_name": "workflow.png",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.8683573441282693,
+          "compression_cost_per_MiB": 0.03856056362265349
+        },
+        "2": {
+          "compression_ratio": 0.8686153113465889,
+          "compression_cost_per_MiB": 0.04264300619915069
+        },
+        "3": {
+          "compression_ratio": 0.8684565622891615,
+          "compression_cost_per_MiB": 0.044894383807596146
+        }
+      }
+    },
+    "trace": {
+      "file_name": "e9f019d580bb5333.qlog",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.10357992129305447,
+          "compression_cost_per_MiB": 0.007094202439360788
+        },
+        "2": {
+          "compression_ratio": 0.07664234825375232,
+          "compression_cost_per_MiB": 0.01726179862862793
+        },
+        "3": {
+          "compression_ratio": 0.0683627220969956,
+          "compression_cost_per_MiB": 0.05271802070836251
+        }
+      }
+    },
+    "tabular": {
+      "file_name": "candidate_traces.csv",
+      "levels": {
+        "0": {
+          "compression_ratio": 1.0,
+          "compression_cost_per_MiB": 0.0
+        },
+        "1": {
+          "compression_ratio": 0.15532289243666791,
+          "compression_cost_per_MiB": 0.00947684908870065
+        },
+        "2": {
+          "compression_ratio": 0.12892238196930844,
+          "compression_cost_per_MiB": 0.025562936895437545
+        },
+        "3": {
+          "compression_ratio": 0.12402034724482586,
+          "compression_cost_per_MiB": 0.056841313495550286
+        }
+      }
+    }
+  },
+  "code_sha256": "a1d1dd3d018a578baafcd9521a3125377ca161ad310eb5bd66a19bbe0e6cb275"
+}

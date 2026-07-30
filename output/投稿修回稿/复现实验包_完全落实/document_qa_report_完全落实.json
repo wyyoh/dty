@@ -1,0 +1,116 @@
+{
+  "schema_version": "complete-revision-qa-1.0",
+  "status": "pass",
+  "failures": [],
+  "documents": {
+    "弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx": {
+      "sha256": "377f369dd8e817b7fdb5d722f274fdd087dcaaf592403f187d7ede64e5659318",
+      "bytes": 1311415
+    },
+    "修改说明_完全落实.docx": {
+      "sha256": "e01992bcc675a5457e347bbac95f675cd7e5b1475a3ae2f3fc5bd5b4106bb65b",
+      "bytes": 962683
+    }
+  },
+  "word_structure": {
+    "omml_equation_paragraphs": 14,
+    "seq_table_fields": 10,
+    "seq_figure_fields": 10,
+    "seq_equation_fields": 14,
+    "ref_fields": 16,
+    "bookmarks": 34,
+    "missing_ref_bookmarks": [],
+    "stale_tokens": [],
+    "chinese_abstract_characters": 197
+  },
+  "raw_row_counts": {
+    "compression_calibration": 960,
+    "crypto_calibration": 900,
+    "mu_multiscale": 540,
+    "deff_runs": 112,
+    "baseline_runs": 160,
+    "candidate_traces": 23009,
+    "sensitivity_local": 81,
+    "sensitivity_stress": 81,
+    "fullstack_formal": 480,
+    "fullstack_summary": 48,
+    "fullstack_paired_summary": 36,
+    "fullstack_warmup_files": 48
+  },
+  "protocol_completion": {
+    "completed_at_utc": "2026-07-12T04:22:49.275080+00:00",
+    "smoke_success": true,
+    "deff": {
+      "tcp_tls13": 4,
+      "quic_v1_tls13": 4
+    },
+    "calibration_attempts": 112,
+    "calibration_successes": 112,
+    "baseline_attempts": 160,
+    "baseline_successes": 158
+  },
+  "fullstack_completion": {
+    "attempts": 480,
+    "successes": 480,
+    "failures": 0
+  },
+  "fullstack_code_hash_failures": [],
+  "fullstack_input_snapshot_hashes": {
+    "data/real_network_test/test_1MB.bin": "65094f0ed34813e3ab7d082d9d0120a9ecff28fcc62cf3304cadd0d6ed3eba29",
+    "output/投稿修回稿/弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx": "ecd368ad3b1091df36077e5eaf40f6fb5c8807528dae3d569ddf3fd3b0a00278"
+  },
+  "fullstack_manifest_failures": [],
+  "recomputed_deff": {
+    "tcp_tls13": 4,
+    "quic_v1_tls13": 4
+  },
+  "mu_recomputed_ns_per_fragment": 987.8545119760261,
+  "mu_reported_ns_per_fragment": 987.854511976026,
+  "bundle_manifest_failures": [],
+  "invalid_json_artifacts": [],
+  "unit_tests": {
+    "return_code": 0,
+    "reported_29_tests": true,
+    "reported_ok": true
+  },
+  "pdf": {
+    "manuscript": {
+      "pages": 15,
+      "page_text_lengths": [
+        2363,
+        1842,
+        1306,
+        1297,
+        1370,
+        486,
+        1229,
+        532,
+        1581,
+        885,
+        942,
+        666,
+        1362,
+        3923,
+        112
+      ],
+      "blank_pages": [],
+      "sha256": "724a7ac946f47581e87bdd23b6747b9a1f695b6cddd57baf01863d8f75d58de3",
+      "bytes": 1619674
+    },
+    "response": {
+      "pages": 2,
+      "page_text_lengths": [
+        1199,
+        506
+      ],
+      "blank_pages": [],
+      "sha256": "79f6936f07aefddf0aeb9e089eedecf1ee924ae79a31db4d9a5ae8762de93291",
+      "bytes": 186024
+    }
+  },
+  "visual_review": {
+    "manuscript_pages_reviewed": 15,
+    "response_pages_reviewed": 2,
+    "result": "no clipped tables, detached captions, overlaps, or blank pages"
+  }
+}

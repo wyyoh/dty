@@ -1,0 +1,64 @@
+{
+  "schema_version": "route-b-final-qa-1.0",
+  "created_utc": "2026-07-10T12:38:00.612891+00:00",
+  "status": "pass",
+  "documents": {
+    "弱网环境下的压缩-分片-加密协同优化方法_路线B可复核修回稿.docx": {
+      "sha256": "3de67047e02381181bbcfcfa056543d098c136ab25546fa1776a09d8f0348e8c",
+      "bytes": 646730
+    },
+    "弱网环境下的压缩-分片-加密协同优化方法_路线B可复核修回稿.pdf": {
+      "sha256": "464eb51b70e0aee74c7c9ef294678d93db5fa64456d674bb272d9228e5313938",
+      "bytes": 1026866,
+      "pages": 12
+    },
+    "修改说明_路线B.docx": {
+      "sha256": "1f7e5ec39e641db5d0588193a7510fceee55d2fb9132381282f6688b8bfb91a7",
+      "bytes": 962411
+    },
+    "修改说明_路线B.pdf": {
+      "sha256": "cfe76a4cbdc73558b4f4f3f5dd0db1ba729d89ec5aa16b8a61ad774751eae609",
+      "bytes": 184637,
+      "pages": 2
+    }
+  },
+  "word_structure": {
+    "paragraphs": 175,
+    "tables": 18,
+    "sections": 32,
+    "inline_shapes": 8,
+    "omml_equations": 14,
+    "seq_table_fields": 7,
+    "seq_figure_fields": 8,
+    "seq_equation_fields": 14,
+    "ref_fields": 15,
+    "bookmarks": 29,
+    "broken_ref_bookmarks": [],
+    "stale_tokens": [],
+    "missing_expected_values": [],
+    "abbreviation_first_definitions": {
+      "RTT": true,
+      "AEAD": true,
+      "TCP_TLS": true,
+      "QUIC": true
+    }
+  },
+  "raw_row_counts": {
+    "crypto_calibration_raw.csv": 900,
+    "recovery_calibration_raw.csv": 120,
+    "sensitivity_local_81.csv": 81,
+    "sensitivity_stress_81.csv": 81,
+    "candidate_traces.csv": 23009
+  },
+  "experiment_manifest_failures": [],
+  "unit_tests": {
+    "return_code": 0,
+    "reported_26_tests": true,
+    "reported_ok": true
+  },
+  "visual_review": {
+    "manuscript_pages_reviewed": 12,
+    "response_pages_reviewed": 2,
+    "result": "no clipped tables, detached captions, overlapping objects, or blank pages after third render iteration"
+  }
+}

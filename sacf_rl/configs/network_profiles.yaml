@@ -1,0 +1,28 @@
+schema_version: 1
+profiles:
+  stable_good:
+    - {duration_s: 60, bandwidth_mbps: 50, delay_ms: 15, loss_rate: 0.001, jitter_ms: 2, reorder_rate: 0.0, duplicate_rate: 0.0}
+  stable_weak:
+    - {duration_s: 60, bandwidth_mbps: 5, delay_ms: 120, loss_rate: 0.03, jitter_ms: 25, reorder_rate: 0.005, duplicate_rate: 0.001}
+  bandwidth_drop:
+    - {duration_s: 15, bandwidth_mbps: 20, delay_ms: 40, loss_rate: 0.005, jitter_ms: 5, reorder_rate: 0.0, duplicate_rate: 0.0}
+    - {duration_s: 20, bandwidth_mbps: 2, delay_ms: 80, loss_rate: 0.02, jitter_ms: 15, reorder_rate: 0.002, duplicate_rate: 0.0}
+    - {duration_s: 15, bandwidth_mbps: 12, delay_ms: 45, loss_rate: 0.005, jitter_ms: 5, reorder_rate: 0.0, duplicate_rate: 0.0}
+  rtt_spike:
+    - {duration_s: 15, bandwidth_mbps: 10, delay_ms: 30, loss_rate: 0.005, jitter_ms: 3, reorder_rate: 0.0, duplicate_rate: 0.0}
+    - {duration_s: 15, bandwidth_mbps: 10, delay_ms: 300, loss_rate: 0.01, jitter_ms: 60, reorder_rate: 0.005, duplicate_rate: 0.0}
+    - {duration_s: 15, bandwidth_mbps: 10, delay_ms: 40, loss_rate: 0.005, jitter_ms: 4, reorder_rate: 0.0, duplicate_rate: 0.0}
+  burst_loss:
+    - {duration_s: 15, bandwidth_mbps: 8, delay_ms: 80, loss_rate: 0.01, jitter_ms: 10, reorder_rate: 0.0, duplicate_rate: 0.0}
+    - {duration_s: 8, bandwidth_mbps: 8, delay_ms: 100, loss_rate: 0.15, jitter_ms: 35, reorder_rate: 0.01, duplicate_rate: 0.002}
+    - {duration_s: 20, bandwidth_mbps: 8, delay_ms: 80, loss_rate: 0.01, jitter_ms: 10, reorder_rate: 0.0, duplicate_rate: 0.0}
+  recovery:
+    - {duration_s: 20, bandwidth_mbps: 2, delay_ms: 180, loss_rate: 0.08, jitter_ms: 40, reorder_rate: 0.01, duplicate_rate: 0.002}
+    - {duration_s: 20, bandwidth_mbps: 15, delay_ms: 45, loss_rate: 0.005, jitter_ms: 5, reorder_rate: 0.0, duplicate_rate: 0.0}
+  mixed_mobile:
+    - {duration_s: 10, bandwidth_mbps: 12, delay_ms: 40, loss_rate: 0.005, jitter_ms: 5, reorder_rate: 0.0, duplicate_rate: 0.0}
+    - {duration_s: 10, bandwidth_mbps: 3, delay_ms: 160, loss_rate: 0.05, jitter_ms: 35, reorder_rate: 0.01, duplicate_rate: 0.002}
+    - {duration_s: 10, bandwidth_mbps: 7, delay_ms: 80, loss_rate: 0.02, jitter_ms: 15, reorder_rate: 0.003, duplicate_rate: 0.0}
+    - {duration_s: 10, bandwidth_mbps: 1.5, delay_ms: 250, loss_rate: 0.10, jitter_ms: 55, reorder_rate: 0.015, duplicate_rate: 0.003}
+    - {duration_s: 15, bandwidth_mbps: 10, delay_ms: 50, loss_rate: 0.008, jitter_ms: 6, reorder_rate: 0.0, duplicate_rate: 0.0}
+

@@ -1,0 +1,14 @@
+Route-B experiment suite completed successfully.
+completed_utc=2026-07-10T12:18:08.768656+00:00
+calibration_sha256=40495378847479e363abb41582bab0ca00ff4bffa2f9ffdd6e3645404bb9e076
+baseline_comparison.csv_rows=4
+heldout_static_training_scores.csv_rows=72
+ablation_7.csv_rows=7
+security_requirements.csv_rows=4
+sensitivity_local_81.csv_rows=81
+sensitivity_stress_81.csv_rows=81
+network_sweeps.csv_rows=92
+candidate_traces.csv_rows=23009
+recovery_calibration_summary.csv_rows=4
+figure_count=9
+all_reported experiment rows were produced by optimizer evaluation calls

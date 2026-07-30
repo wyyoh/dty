@@ -1,0 +1,22 @@
+{
+  "cipher": "TLS_AES_128_GCM_SHA256",
+  "digest_sha256": "fecb903adb9e5e8063fa8734960f2b56422670aa331f47d07e80a8f9679668b3",
+  "digest_verified": true,
+  "file_size_bytes": 1048576,
+  "fragment_count": 16,
+  "fragment_size_bytes": 65536,
+  "goodput_mbps": 18.23956534500153,
+  "handshake_seconds": 0.086748027,
+  "max_inflight_fragments": 4,
+  "mean_inflight_fragments": 3.8113334762039215,
+  "offered_window": 4,
+  "peer_certificate_verified": true,
+  "protocol": "quic_v1_tls13",
+  "quic_implementation": "aioquic 1.3.0",
+  "run_id": "baseline_loss_quic_p00_r01",
+  "status": "ok",
+  "tls_version": "TLSv1.3",
+  "total_seconds": 0.8248359,
+  "trace_file": "traces/baseline_loss_quic_p00_r01.csv",
+  "transfer_seconds": 0.459912714
+}

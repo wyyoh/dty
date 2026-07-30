@@ -1,0 +1,23 @@
+schema_version: 1
+seed: 20260729
+superblock_size: 4194304
+fragment_sizes:
+  - 4096
+  - 16384
+  - 65536
+  - 262144
+  - 1048576
+  - 4194304
+compression_levels:
+  0: 0
+  1: 1
+  2: 6
+  3: 15
+crypto_profiles:
+  - SM4_CBC_HMAC_SM3
+  - AES_256_GCM
+  - MOCK_AEAD
+security_level: 3
+minimum_tag_bits: 128
+decision_cooldown_blocks: 1
+max_memory_mib: 256

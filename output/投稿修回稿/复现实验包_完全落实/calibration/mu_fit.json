@@ -1,0 +1,38 @@
+{
+  "created_at_utc": "2026-07-10T14:27:30.344619+00:00",
+  "definition": "elapsed_ns = intercept + beta_byte*file_bytes + mu*fragment_count",
+  "intercept_ns": 719742.5678198441,
+  "beta_byte_ns_per_byte": 0.2667951284744842,
+  "mu_ns_per_fragment": 987.854511976026,
+  "mu_ms_per_fragment": 0.0009878545119760258,
+  "mu_bootstrap_95_ci_ns": [
+    855.2881395343932,
+    1127.0989366009787
+  ],
+  "r_squared": 0.9677396217665138,
+  "repetitions_per_case": 30,
+  "warmups_per_case": 3,
+  "seed": 20260710,
+  "raw_observations": 540,
+  "file_sizes_bytes": [
+    65536,
+    1048576,
+    10485760,
+    104857600
+  ],
+  "fragment_sizes_bytes": [
+    4096,
+    16384,
+    65536,
+    262144,
+    1048576
+  ],
+  "environment": {
+    "python": "3.12.1 (tags/v3.12.1:2305ca5, Dec  7 2023, 22:03:25) [MSC v.1937 64 bit (AMD64)]",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "AMD64 Family 25 Model 116 Stepping 1, AuthenticAMD",
+    "cpu_count": 16,
+    "numpy": "2.5.1",
+    "timer": "time.perf_counter_ns"
+  }
+}

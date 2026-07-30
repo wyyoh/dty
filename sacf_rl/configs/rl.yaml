@@ -1,0 +1,23 @@
+schema_version: 1
+seed: 20260729
+environment:
+  file_size_bytes: 10485760
+  superblock_size: 1048576
+  compressibility: 0.55
+  entropy_bits: 5.5
+  training_profiles: [stable_good, stable_weak, bandwidth_drop, rtt_spike, burst_loss, recovery, mixed_mobile]
+  evaluation_profiles: [bandwidth_drop, rtt_spike, burst_loss, recovery, mixed_mobile]
+reward:
+  completion_time: 1.0
+  goodput: 0.10
+  cpu: 0.05
+  switching: 0.02
+  wire_overhead: 0.05
+ppo:
+  learning_rate: 0.0003
+  n_steps: 128
+  batch_size: 64
+  gamma: 0.99
+  gae_lambda: 0.95
+  policy_layers: [256, 128]
+

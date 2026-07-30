@@ -1,0 +1,19 @@
+schema_version: 1
+fcst:
+  compression_id: 1
+  fragment_size: 65536
+  crypto_profile: AES_256_GCM
+ttt:
+  loss_threshold: 0.04
+  severe_loss_threshold: 0.10
+  rtt_threshold_ms: 150
+  severe_rtt_threshold_ms: 300
+  stable: {compression_id: 1, fragment_size: 1048576, crypto_profile: AES_256_GCM}
+  weak: {compression_id: 2, fragment_size: 16384, crypto_profile: AES_256_GCM}
+  severe: {compression_id: 3, fragment_size: 4096, crypto_profile: AES_256_GCM}
+fallback:
+  preferred:
+    - {compression_id: 1, fragment_size: 65536, crypto_profile: AES_256_GCM}
+    - {compression_id: 1, fragment_size: 65536, crypto_profile: SM4_CBC_HMAC_SM3}
+    - {compression_id: 0, fragment_size: 65536, crypto_profile: AES_256_GCM}
+

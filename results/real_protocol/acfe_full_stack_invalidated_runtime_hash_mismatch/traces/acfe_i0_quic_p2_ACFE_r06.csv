@@ -1,0 +1,6 @@
+protocol,run_id,sequence,payload_bytes,send_ns,ack_ns,fragment_rtt_ms,inflight_after_send,inflight_after_ack
+quic_v1_tls13,acfe_i0_quic_p2_ACFE_r06,0,87635,16646139162675,16646902968610,763.805935,1,3
+quic_v1_tls13,acfe_i0_quic_p2_ACFE_r06,1,87635,16646139181864,16647580576220,1441.394356,2,3
+quic_v1_tls13,acfe_i0_quic_p2_ACFE_r06,2,87635,16646139197194,16648286191394,2146.9942,3,2
+quic_v1_tls13,acfe_i0_quic_p2_ACFE_r06,3,87635,16646139210731,16649169751412,3030.540681,4,1
+quic_v1_tls13,acfe_i0_quic_p2_ACFE_r06,4,75263,16646903061856,16649907506771,3004.444915,4,0

@@ -1,0 +1,105 @@
+{
+  "schema_version": "route-b-manifest-1.0",
+  "created_utc": "2026-07-10T12:18:08.770658+00:00",
+  "artifacts": {
+    "ablation_7.csv": {
+      "sha256": "123ba64916ab9087b47d936d9c55a18a7a51eb155db8f3907ed9d21c26a9628e",
+      "bytes": 4244
+    },
+    "baseline_comparison.csv": {
+      "sha256": "5d6dfb973dc20ff1337b37face8e250c1c9466d3ea04c71f7233e8c9324f1281",
+      "bytes": 1016
+    },
+    "calibration_statistics.json": {
+      "sha256": "ec0b7190a9b9d81f81cfb7cf321765342122ccb004af9052ceca390755fbb79e",
+      "bytes": 509
+    },
+    "candidate_traces.csv": {
+      "sha256": "398de88233ea8c7b4f9c8a47d75297111fecf9ac0c4653d04e704c0dfa4f335b",
+      "bytes": 10091036
+    },
+    "figures/ablation_7.png": {
+      "sha256": "4159f1ea5b0dc65171a799cc01d964afd19d960ec8182ce6c2bc6c9c20ca6d02",
+      "bytes": 59488
+    },
+    "figures/baseline_comparison.png": {
+      "sha256": "bc6ed385d037695630e2aaca02ef503a5418c1c80184bd85b4523735d7b1471a",
+      "bytes": 60822
+    },
+    "figures/security_requirements.png": {
+      "sha256": "7756a49dee93bc911032ded10ebb1d0483e98e5b45f7f9e8d4d28764ab606a45",
+      "bytes": 55230
+    },
+    "figures/sensitivity_local_81.png": {
+      "sha256": "0f83f3e0bf86f6d884dce0a8f84ba4e507587f6ff272cf67a70047fe055cb442",
+      "bytes": 81733
+    },
+    "figures/sensitivity_stress_81.png": {
+      "sha256": "274966a97907c4b12c70ac984c399af857f8149deaea65e2f5c03152ef01d80a",
+      "bytes": 64001
+    },
+    "figures/sweep_bandwidth_MBps.png": {
+      "sha256": "6c0a458ad3ae5c5e9be56cbf28dfeb65700c61a0eda699249d1bd91167326f57",
+      "bytes": 64941
+    },
+    "figures/sweep_file_size_mb.png": {
+      "sha256": "cf83ec1ea858a104febf7a71c75e8cd6f4c037288fc1df8af7e6ec83f1b91b99",
+      "bytes": 71430
+    },
+    "figures/sweep_loss_rate.png": {
+      "sha256": "a6d7034d4b9274954d0dc705b2d708ea8ed57270c527fb1d289fd4289e42ce35",
+      "bytes": 82875
+    },
+    "figures/sweep_rtt_ms.png": {
+      "sha256": "ef329aefbc230ae8312d0659cbce77d958159b87f2de54fabbbe573b5e40e069",
+      "bytes": 70217
+    },
+    "heldout_static_training_scores.csv": {
+      "sha256": "5a41965ae3504dd3c3ef6b08636fbac4c6d1ebba3d551babdfefb00775c04333",
+      "bytes": 2784
+    },
+    "network_sweeps.csv": {
+      "sha256": "ca37bd8ba60080550b9596a4bd03436f0e3ce8c7bc99ac59b51cddc6627ac40f",
+      "bytes": 15654
+    },
+    "recovery_calibration_summary.csv": {
+      "sha256": "bbfa70b98cb64cca1490fc840fe161f15c4df3894b9b6c25577190fca7995541",
+      "bytes": 486
+    },
+    "run_config.json": {
+      "sha256": "69b868f28cd83cd297d810b5c14166399ce08647934048029cde456345146e5b",
+      "bytes": 4012
+    },
+    "run_log.txt": {
+      "sha256": "1ab24aa20b1bc6ca78b2f4174fa5ef32a034bd7bb01d8c25ed7a334059b433a8",
+      "bytes": 577
+    },
+    "security_requirements.csv": {
+      "sha256": "cb0849e1df7992a368009c0aca9ef542565a5f52694b3bd1a835c7e3bb052246",
+      "bytes": 2468
+    },
+    "sensitivity_local_81.csv": {
+      "sha256": "7fd466aea340c4ce0f02f8c26685b169daa910e4ac42676de5ce016bbc8620bb",
+      "bytes": 50821
+    },
+    "sensitivity_stress_81.csv": {
+      "sha256": "8799486a7f9983b8c745bdb3e715c0cb14bb367100c5fea8480130cf31395b72",
+      "bytes": 49500
+    }
+  },
+  "sources": {
+    "src/compression.py": "4e16875e5d78a36c682a0d766d9c98405007c6147730f54870e705cca3fb1bfc",
+    "src/encryption.py": "0cb89eda2d3c619f9873f25eb7b5cdfeb6efafdb12bc1094e34773b1c3c9b127",
+    "src/fragmentation.py": "b9469deb8eeb111ef1c237a6fdf20be943b1f28f7ab484353b63d8259eb3f631",
+    "src/transmission.py": "104a0c4c8909c80dc7bbf0ff1973156dd215dd81f5811b4dfb33ba69fc6467aa",
+    "src/optimizer.py": "ab43326529f204c1e08c74dd9eb8d27aa20bb3e67ebb738c2821a594d3c3e997",
+    "src/route_b_baselines.py": "4a5d43790e8a90834079c41c05ff4ce796f62bb3a89d42e4e3bc2c4029fe6474",
+    "real_network_test/crypto_adapter.py": "6e7606625be6d7535c97a027e960e3dd43389ca5120f2c7eb592e4cff16c8c94",
+    "experiments/run_route_b_calibration.py": "230b1040b30ec0f111988053956d7badc401375474ec6215b3bb2c5d42676ced",
+    "experiments/run_route_b_experiments.py": "ccbe198ca0b67df1d39c7fb34997c1e6bf698f38c63e925e48e66a191030e8d4",
+    "requirements.txt": "56c8820d39dc9f76d73fd62c837eec5876083dfc95b229c240dde2880dd82d55"
+  },
+  "calibration": {
+    "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_final\\calibration_profiles.json": "40495378847479e363abb41582bab0ca00ff4bffa2f9ffdd6e3645404bb9e076"
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "capabilities": {
+    "aioquic": true,
+    "gmssl_sm4": true,
+    "gymnasium": true,
+    "hashlib_sm3": true,
+    "is_admin": false,
+    "is_linux": false,
+    "maskable_ppo": true,
+    "mock_aead": true,
+    "notes": [
+      "TCP_INFO and tc/netem adapters require Linux; simulation remains available.",
+      "SM4-GCM is masked because this project has no vetted library backend; the legacy hand-written GHASH implementation is intentionally excluded."
+    ],
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.1",
+    "sm4_cbc": true,
+    "sm4_cbc_hmac_sm3": true,
+    "sm4_ctr": true,
+    "sm4_gcm_vetted": false,
+    "tc_netem": false,
+    "tcp_info": false,
+    "torch": true,
+    "zstandard": true
+  },
+  "created_utc": "2026-07-29T13:17:48.138309+00:00",
+  "logical_cpu_count": 16,
+  "memory_total_mib": 28356.863,
+  "packages": {
+    "aioquic": "1.3.0",
+    "cryptography": "49.0.0",
+    "gmssl": "3.2.2",
+    "gymnasium": "1.3.0",
+    "numpy": "2.5.1",
+    "sb3-contrib": "2.9.0",
+    "stable-baselines3": "2.9.0",
+    "torch": "2.13.0",
+    "zstandard": "0.25.0"
+  },
+  "physical_cpu_count": 8,
+  "platform": "Windows-11-10.0.26200-SP0",
+  "processor": "AMD64 Family 25 Model 116 Stepping 1, AuthenticAMD",
+  "python": "3.12.1"
+}

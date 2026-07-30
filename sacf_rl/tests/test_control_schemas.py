@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from sacf_rl.control_plane.actions import ActionCodec
+from sacf_rl.control_plane.state import FEATURE_NAMES, StateBuilder
+from sacf_rl.control_plane.telemetry import TelemetrySnapshot
+from sacf_rl.data_plane.models import ApplicationCryptoProfile
+
+
+def snapshot(**overrides: object) -> TelemetrySnapshot:
+    values: dict[str, object] = {
+        "timestamp_s": 1.0,
+        "backend": "simulated",
+        "transport": "simulated",
+        "block_id": 0,
+        "file_size_bytes": 10_000,
+        "bytes_sent": 1_000,
+        "bytes_acked": 900,
+        "goodput_bps": 1_000_000.0,
+        "srtt_ms": 100.0,
+        "loss_rate": 0.02,
+        "cpu_percent": 20.0,
+        "memory_mib": 64.0,
+        "compressibility": 0.5,
+        "content_entropy_bits": 5.0,
+        "current_compression_id": 1,
+        "current_fragment_size": 65536,
+        "current_crypto_profile": "AES_256_GCM",
+    }
+    values.update(overrides)
+    return TelemetrySnapshot(**values)  # type: ignore[arg-type]
+
+
+def test_telemetry_preserves_missing_protocol_fields() -> None:
+    value = snapshot(goodput_bps=None, cwnd_bytes=None, pto_count=None)
+    assert value.to_dict()["cwnd_bytes"] is None
+    with pytest.raises(ValueError, match="bytes_acked"):
+        snapshot(bytes_sent=1, bytes_acked=2)
+
+
+def test_state_is_fixed_float32_with_padding_and_missing_mask() -> None:
+    builder = StateBuilder(history_length=8)
+    state = builder.build([snapshot(goodput_bps=None)])
+    assert state.dtype == np.float32
+    assert state.shape == (builder.observation_size,)
+    rows = state.reshape(8, len(FEATURE_NAMES) * 2)
+    assert np.all(rows[:7, len(FEATURE_NAMES) :] == 1.0)
+    goodput_index = FEATURE_NAMES.index("log_goodput_bps")
+    assert rows[-1, goodput_index] == 0.0
+    assert rows[-1, len(FEATURE_NAMES) + goodput_index] == 1.0
+
+
+def test_state_schema_and_normalization_round_trip(tmp_path: Path) -> None:
+    builder = StateBuilder()
+    builder.fit([snapshot(goodput_bps=1e6), snapshot(goodput_bps=2e6, srtt_ms=None)])
+    path = tmp_path / "state-schema.json"
+    builder.save(path)
+    loaded = StateBuilder.load(path)
+    assert loaded.schema_hash == builder.schema_hash
+    assert loaded.stats_hash == builder.stats_hash
+    assert np.array_equal(loaded.build([snapshot()]), builder.build([snapshot()]))
+
+
+def test_action_ids_are_stable_and_transport_is_absent(tmp_path: Path) -> None:
+    codec = ActionCodec()
+    assert len(codec) == 4 * 6 * 7
+    assert codec.encode(0, 4096, ApplicationCryptoProfile.NONE) == 0
+    assert codec.encode(0, 4096, ApplicationCryptoProfile.MOCK_AEAD) == 6
+    assert codec.encode(1, 4096, ApplicationCryptoProfile.NONE) == 42
+    path = tmp_path / "actions.json"
+    codec.save(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert "transport" not in " ".join(raw["fields"])
+    assert ActionCodec.load_and_validate(path).schema_hash == codec.schema_hash
+
+
+def test_action_codec_rejects_invalid_ids_and_tuples() -> None:
+    codec = ActionCodec()
+    with pytest.raises(ValueError):
+        codec.decode(-1)
+    with pytest.raises(ValueError):
+        codec.decode(len(codec))
+    with pytest.raises(ValueError):
+        codec.encode(5, 4096, ApplicationCryptoProfile.NONE)
+

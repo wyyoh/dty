@@ -1,0 +1,6 @@
+protocol,run_id,sequence,payload_bytes,send_ns,ack_ns,fragment_rtt_ms,inflight_after_send,inflight_after_ack
+tcp_tls13,acfe_i0_tls_p10_FixedProfile_w01,0,87566,18170078170290,18171219998289,1141.827999,1,3
+tcp_tls13,acfe_i0_tls_p10_FixedProfile_w01,1,87566,18170078272793,18172400924101,2322.651308,2,3
+tcp_tls13,acfe_i0_tls_p10_FixedProfile_w01,2,87566,18170078384022,18173838612783,3760.228761,3,2
+tcp_tls13,acfe_i0_tls_p10_FixedProfile_w01,3,87566,18170078412208,18175372925661,5294.513453,4,1
+tcp_tls13,acfe_i0_tls_p10_FixedProfile_w01,4,80330,18171220375795,18175992447331,4772.071536,4,0

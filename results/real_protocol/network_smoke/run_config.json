@@ -1,0 +1,37 @@
+{
+  "created_at_utc": "2026-07-10T14:33:54.737041+00:00",
+  "seed": 20260710,
+  "topology": "client namespace -> router namespace -> server namespace",
+  "one_way_delay_ms": 25,
+  "nominal_rtt_ms": 50,
+  "rate_mbit_each_direction": 80,
+  "loss_model": "tc-netem independent random packet loss, fixed seed per run",
+  "fragment_size_bytes": 65536,
+  "deff_definition": "smallest offered window whose median goodput reaches 95% of the maximum median goodput for that protocol",
+  "deff_windows": [
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64
+  ],
+  "deff_file_size_bytes": 8388608,
+  "deff_loss_percent": 2,
+  "calibration_repetitions": 8,
+  "baseline_file_sizes_bytes_at_2pct": [
+    1048576,
+    5242880,
+    10485760
+  ],
+  "baseline_loss_percent_at_1MiB": [
+    0,
+    2,
+    5,
+    10,
+    20
+  ],
+  "baseline_repetitions": 10,
+  "timeout_seconds": 180
+}

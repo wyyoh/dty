@@ -1,0 +1,21 @@
+{
+  "cipher": "TLS_AES_256_GCM_SHA384",
+  "digest_sha256": "fecb903adb9e5e8063fa8734960f2b56422670aa331f47d07e80a8f9679668b3",
+  "digest_verified": true,
+  "file_size_bytes": 1048576,
+  "fragment_count": 16,
+  "fragment_size_bytes": 65536,
+  "goodput_mbps": 8.629378321069444,
+  "handshake_seconds": 0.11364269,
+  "max_inflight_fragments": 4,
+  "mean_inflight_fragments": 3.2274959028751526,
+  "offered_window": 4,
+  "peer_certificate_verified": true,
+  "protocol": "tcp_tls13",
+  "run_id": "baseline_size_tls_1048576_r09",
+  "status": "ok",
+  "tls_version": "TLSv1.3",
+  "total_seconds": 1.085853567,
+  "trace_file": "traces/baseline_size_tls_1048576_r09.csv",
+  "transfer_seconds": 0.972098764
+}

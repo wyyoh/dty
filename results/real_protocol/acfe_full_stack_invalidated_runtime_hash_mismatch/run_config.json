@@ -1,0 +1,42 @@
+{
+  "created_at_utc": "2026-07-12T07:34:31.062314+00:00",
+  "seed": 20260712,
+  "inputs": [
+    "data/real_network_test/test_1MB.bin",
+    "output/投稿修回稿/弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx"
+  ],
+  "input_file_types": {
+    "data/real_network_test/test_1MB.bin": "synthetic_binary",
+    "output/投稿修回稿/弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx": "office"
+  },
+  "input_sha256": {
+    "data/real_network_test/test_1MB.bin": "65094f0ed34813e3ab7d082d9d0120a9ecff28fcc62cf3304cadd0d6ed3eba29",
+    "output/投稿修回稿/弱网环境下的压缩-分片-加密协同优化方法_完全落实修回稿.docx": "46dac201773bae616e8863a7bb16b2b4cab8f3e38cb3cc215777fe0009be5cfd"
+  },
+  "loss_percent": [
+    0.0,
+    2.0,
+    10.0
+  ],
+  "repetitions": 10,
+  "warmups_per_condition": 1,
+  "execution_schedule": "repetition blocks with deterministic within-block strategy shuffle",
+  "window": 4,
+  "timeout_seconds": 240,
+  "protocols": [
+    "tcp_tls13",
+    "quic_v1_tls13"
+  ],
+  "pipeline": "zlib -> fragments -> per-fragment SM4 -> reliable stream -> verify/decrypt -> join -> zlib restore",
+  "code_sha256": {
+    "experiments/real_protocol/run_acfe_strategy_suite.py": "b587f3574015401d711090212cd131b191f7794e1fa46ab2c5f935566dc85877",
+    "experiments/real_protocol/protocol_endpoint.py": "7701827282ac57f97708f411c4c752dbbd8765c8bafe08309c2307d18f165358",
+    "real_network_test/crypto_adapter.py": "6e7606625be6d7535c97a027e960e3dd43389ca5120f2c7eb592e4cff16c8c94",
+    "src/compression.py": "35218c516db668de6a62c2b0290582e5e4dadd3c1df5bb1c4b5b138e2e27eeb0",
+    "src/encryption.py": "cfb25e443db3f2fdd53fb46f771e257c1f33df0514c0daa46f78035053748261",
+    "src/fragmentation.py": "b9469deb8eeb111ef1c237a6fdf20be943b1f28f7ab484353b63d8259eb3f631",
+    "src/optimizer.py": "a19f62137e1fb2afce64d607763c40daa2717c641a9647bd330d79254857deb0",
+    "src/transmission.py": "934c6e8d42c15a3bc45cf68fc99475fb395453853349509728aef79ff97705cc",
+    "results/compression_corpus_calibration/compression_profiles.json": "df54acc44a89025dc50bbc9053ceb0da17d44bf80491f93d61777298a50e23d5"
+  }
+}

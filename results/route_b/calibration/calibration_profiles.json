@@ -1,0 +1,105 @@
+{
+  "schema_version": "route-b-calibration-1.0",
+  "started_utc": "2026-07-10T12:00:40.327531+00:00",
+  "completed_utc": "2026-07-10T12:03:29.155845+00:00",
+  "method": {
+    "repetitions": 30,
+    "warmups_per_case": 2,
+    "crypto_total_sizes_bytes": [
+      1024,
+      4096,
+      16384
+    ],
+    "crypto_fragment_sizes_bytes": [
+      1024,
+      4096,
+      16384
+    ],
+    "recovery_total_bytes": 65536,
+    "recovery_fragment_counts": [
+      1,
+      4,
+      16,
+      64
+    ],
+    "recovery_inner_loops": 500,
+    "timer": "time.perf_counter_ns",
+    "crypto_scope": "strict gmssl Route-B adapter including key setup and base64 serialization",
+    "recovery_scope": "ordered dictionary lookup and byte join only"
+  },
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "AMD64 Family 25 Model 116 Stepping 1, AuthenticAMD",
+    "python": "3.12.1 (tags/v3.12.1:2305ca5, Dec  7 2023, 22:03:25) [MSC v.1937 64 bit (AMD64)]",
+    "python_executable": "E:\\研究生\\dty\\shiyan_v3\\.venv_route_b\\Scripts\\python.exe",
+    "cpu_count": 16
+  },
+  "crypto_profiles": {
+    "SM4-CTR": {
+      "encryption_cost_per_MB": 10.401783292578337,
+      "decryption_cost_per_MB": 10.650140056332145,
+      "startup_cost_per_fragment_seconds": 0.00020653424570718794,
+      "encryption_startup_seconds": 0.00022941371944868916,
+      "decryption_startup_seconds": 0.00018365477196568671,
+      "encryption_r_squared": 0.959589791251151,
+      "decryption_r_squared": 0.9559618503414102,
+      "observations": 180
+    },
+    "SM4-CBC": {
+      "encryption_cost_per_MB": 7.38184747678735,
+      "decryption_cost_per_MB": 6.84186652124844,
+      "startup_cost_per_fragment_seconds": 0.0,
+      "encryption_startup_seconds": 0.0,
+      "decryption_startup_seconds": 0.0,
+      "encryption_r_squared": 0.9274342183750078,
+      "decryption_r_squared": 0.9263621154787866,
+      "observations": 180
+    },
+    "SM4-CBC-HMAC-SM3": {
+      "encryption_cost_per_MB": 5.982824917689558,
+      "decryption_cost_per_MB": 5.640086835717614,
+      "startup_cost_per_fragment_seconds": 0.0004432795978871998,
+      "encryption_startup_seconds": 0.0005903792173567288,
+      "decryption_startup_seconds": 0.00029617997841767087,
+      "encryption_r_squared": 0.9519145638184211,
+      "decryption_r_squared": 0.9565032839866908,
+      "observations": 180
+    },
+    "SM4-GCM": {
+      "encryption_cost_per_MB": 11.906515115305869,
+      "decryption_cost_per_MB": 11.503621563653855,
+      "startup_cost_per_fragment_seconds": 0.0004459433911701719,
+      "encryption_startup_seconds": 0.0,
+      "decryption_startup_seconds": 0.0008918867823403438,
+      "encryption_r_squared": 0.9589079818741548,
+      "decryption_r_squared": 0.9732047978074564,
+      "observations": 180
+    },
+    "TLS13-SM4-GCM-SM3": {
+      "encryption_cost_per_MB": 11.879760223986684,
+      "decryption_cost_per_MB": 11.769503795988346,
+      "startup_cost_per_fragment_seconds": 0.0,
+      "encryption_startup_seconds": 0.0,
+      "decryption_startup_seconds": 0.0,
+      "encryption_r_squared": 0.9589943839864198,
+      "decryption_r_squared": 0.9635023020388022,
+      "observations": 180
+    }
+  },
+  "recovery": {
+    "mu_seconds_per_fragment": 9.106411667154422e-08,
+    "fixed_intercept_seconds": 1.6296158540630184e-06,
+    "r_squared": 0.8487983220040118,
+    "mean_seconds_by_fragment_count": {
+      "1": 5.3818e-07,
+      "4": 2.77912e-06,
+      "16": 3.6571133333333334e-06,
+      "64": 7.2845e-06
+    },
+    "observations": 120
+  },
+  "raw_files": {
+    "crypto_calibration_raw.csv": "38d03bf9e4ba36e42395e9fcce61a530a0e20e156e548f3bd530f8656c7c666e",
+    "recovery_calibration_raw.csv": "c2f10860fb2b0835c5a838cb1c1198421eb585ca7f78af1bcf41798765857141"
+  }
+}

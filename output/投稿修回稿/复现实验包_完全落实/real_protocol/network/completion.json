@@ -1,0 +1,12 @@
+{
+  "completed_at_utc": "2026-07-12T04:22:49.275080+00:00",
+  "smoke_success": true,
+  "deff": {
+    "tcp_tls13": 4,
+    "quic_v1_tls13": 4
+  },
+  "calibration_attempts": 112,
+  "calibration_successes": 112,
+  "baseline_attempts": 160,
+  "baseline_successes": 158
+}

@@ -1,0 +1,39 @@
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local scratch space and document-rendering QA intermediates.
+tmp/
+work/**
+!work/*.py
+!work/*.ps1
+!work/*.json
+!work/*.md
+!work/route_b_doc_figures/
+!work/route_b_doc_figures/**
+
+# Generated transport payload copies and ephemeral local certificates.
+# Source inputs, checksums, CSV/JSON results, QLOG/PCAP traces and trained
+# model artifacts remain versioned so that the published evidence is auditable.
+results/real_network_received/
+**/received*.bin
+**/received.bin
+**/certificates/server-key.pem
+**/certificates/server-cert.pem
+
+# Redundant archive: the unpacked reproducibility package is versioned.
+output/**/*.zip
+
+# Local editor and operating-system files.
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

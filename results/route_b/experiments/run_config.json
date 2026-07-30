@@ -1,0 +1,130 @@
+{
+  "schema_version": "route-b-experiments-1.0",
+  "created_utc": "2026-07-10T12:18:08.669432+00:00",
+  "deterministic_model": true,
+  "random_seed": null,
+  "calibration_path": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_final\\calibration_profiles.json",
+  "calibration_sha256": "40495378847479e363abb41582bab0ca00ff4bffa2f9ffdd6e3645404bb9e076",
+  "default_scenario": {
+    "scenario_id": "default",
+    "file_size_bytes": 104857600,
+    "bandwidth_MBps": 10.0,
+    "rtt_ms": 50.0,
+    "loss_rate": 0.02
+  },
+  "heldout_training_scenarios": [
+    {
+      "scenario_id": "train-low-bandwidth",
+      "file_size_bytes": 20971520,
+      "bandwidth_MBps": 2.0,
+      "rtt_ms": 150.0,
+      "loss_rate": 0.05
+    },
+    {
+      "scenario_id": "train-balanced",
+      "file_size_bytes": 52428800,
+      "bandwidth_MBps": 8.0,
+      "rtt_ms": 80.0,
+      "loss_rate": 0.02
+    },
+    {
+      "scenario_id": "train-clean",
+      "file_size_bytes": 209715200,
+      "bandwidth_MBps": 25.0,
+      "rtt_ms": 20.0,
+      "loss_rate": 0.005
+    }
+  ],
+  "heldout_selected_parameters": {
+    "compression_level": 3,
+    "fragment_size_bytes": 16384,
+    "encryption_mode": "SM4-CBC-HMAC-SM3"
+  },
+  "security_requirement": "AEAD",
+  "effective_pipeline_depth": 20.0,
+  "calibrated_mu_seconds_per_fragment": 8.72777192469027e-08,
+  "retry_model": "unlimited geometric expectation p/(1-p)",
+  "loss_mapping": "packet loss p -> fragment failure 1-(1-p)^k, k=ceil(mean wire fragment/1400)",
+  "network_packet_payload_bytes": 1400,
+  "candidate_space": {
+    "compression_levels": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "fragment_sizes_bytes": [
+      4096,
+      16384,
+      65536,
+      262144,
+      1048576,
+      4194304
+    ],
+    "encryption_modes": [
+      "SM4-CTR",
+      "SM4-CBC",
+      "SM4-CBC-HMAC-SM3",
+      "SM4-GCM",
+      "TLS13-SM4-GCM-SM3"
+    ],
+    "cartesian_size": 120
+  },
+  "compression_profiles": {
+    "0": {
+      "level": 0,
+      "name": "none",
+      "compression_ratio": 1.0,
+      "compression_cost_per_MB": 0.0,
+      "startup_cost_seconds": 0.0
+    },
+    "1": {
+      "level": 1,
+      "name": "lightweight",
+      "compression_ratio": 0.85,
+      "compression_cost_per_MB": 0.002,
+      "startup_cost_seconds": 0.0002
+    },
+    "2": {
+      "level": 2,
+      "name": "medium",
+      "compression_ratio": 0.65,
+      "compression_cost_per_MB": 0.006,
+      "startup_cost_seconds": 0.002
+    },
+    "3": {
+      "level": 3,
+      "name": "strong",
+      "compression_ratio": 0.45,
+      "compression_cost_per_MB": 0.015,
+      "startup_cost_seconds": 0.008
+    }
+  },
+  "compression_profile_status": "explicit deterministic simulation assumptions; not measured corpus ratios",
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.1 (tags/v3.12.1:2305ca5, Dec  7 2023, 22:03:25) [MSC v.1937 64 bit (AMD64)]",
+    "python_executable": "E:\\研究生\\dty\\shiyan_v3\\.venv_route_b\\Scripts\\python.exe"
+  },
+  "output_row_counts": {
+    "baseline_comparison.csv": 4,
+    "heldout_static_training_scores.csv": 72,
+    "ablation_7.csv": 7,
+    "security_requirements.csv": 4,
+    "sensitivity_local_81.csv": 81,
+    "sensitivity_stress_81.csv": 81,
+    "network_sweeps.csv": 92,
+    "candidate_traces.csv": 23009,
+    "recovery_calibration_summary.csv": 4
+  },
+  "recovery_bootstrap": {
+    "method": "stratified percentile bootstrap of OLS slope",
+    "replicates": 10000,
+    "seed": 20260710,
+    "mu_bootstrap_mean_seconds_per_fragment": 8.728852375885279e-08,
+    "mu_ci95_lower_seconds_per_fragment": 7.97057405618964e-08,
+    "mu_ci95_upper_seconds_per_fragment": 9.558993127499756e-08,
+    "raw_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_final\\recovery_calibration_raw.csv",
+    "raw_file_sha256": "d5a4313a699a0a485c0b892f8ee3d3e8b1b9481ef075f3a7f6598c278ad0abae"
+  }
+}

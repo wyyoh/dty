@@ -1,0 +1,139 @@
+{
+  "schema_version": "route-b-experiments-2.0",
+  "created_utc": "2026-07-12T08:29:58.909298+00:00",
+  "deterministic_model": true,
+  "random_seed": null,
+  "calibration_path": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\calibration_profiles.json",
+  "calibration_sha256": "f9b8aa15cadef806cb0c1599c621bd6785469227dcf145bfe14e9bb030698c6d",
+  "compression_calibration_path": "E:\\研究生\\dty\\shiyan_v3\\results\\compression_corpus_calibration\\compression_profiles.json",
+  "compression_calibration_sha256": "df54acc44a89025dc50bbc9053ceb0da17d44bf80491f93d61777298a50e23d5",
+  "default_file_type": "synthetic_binary",
+  "default_scenario": {
+    "scenario_id": "default",
+    "file_size_bytes": 104857600,
+    "bandwidth_MBps": 10.0,
+    "rtt_ms": 50.0,
+    "loss_rate": 0.02
+  },
+  "heldout_training_scenarios": [
+    {
+      "scenario_id": "train-low-bandwidth",
+      "file_size_bytes": 20971520,
+      "bandwidth_MBps": 2.0,
+      "rtt_ms": 150.0,
+      "loss_rate": 0.05
+    },
+    {
+      "scenario_id": "train-balanced",
+      "file_size_bytes": 52428800,
+      "bandwidth_MBps": 8.0,
+      "rtt_ms": 80.0,
+      "loss_rate": 0.02
+    },
+    {
+      "scenario_id": "train-clean",
+      "file_size_bytes": 209715200,
+      "bandwidth_MBps": 25.0,
+      "rtt_ms": 20.0,
+      "loss_rate": 0.005
+    }
+  ],
+  "heldout_selected_parameters": {
+    "compression_level": 2,
+    "fragment_size_bytes": 16384,
+    "encryption_mode": "SM4-CBC-HMAC-SM3"
+  },
+  "security_requirement": "AEAD",
+  "effective_pipeline_depth": 4.0,
+  "calibrated_mu_seconds_per_fragment": 9.878545119760258e-07,
+  "retry_model": "application-layer whole-fragment ARQ with at most 30 retransmissions per fragment",
+  "minimum_delivery_success_probability": 0.99,
+  "loss_mapping": "packet loss p -> fragment failure 1-(1-p)^k, k=ceil(mean wire fragment/1400)",
+  "network_packet_payload_bytes": 1400,
+  "candidate_space": {
+    "compression_levels": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "fragment_sizes_bytes": [
+      4096,
+      16384,
+      65536,
+      262144,
+      1048576,
+      4194304
+    ],
+    "encryption_modes": [
+      "SM4-CTR",
+      "SM4-CBC",
+      "SM4-CBC-HMAC-SM3",
+      "SM4-GCM",
+      "TLS13-SM4-GCM-SM3"
+    ],
+    "cartesian_size": 120
+  },
+  "compression_profiles": {
+    "0": {
+      "level": 0,
+      "name": "zlib-synthetic_binary-level-0",
+      "compression_ratio": 1.0,
+      "compression_cost_per_MB": 0.0,
+      "startup_cost_seconds": 0.0
+    },
+    "1": {
+      "level": 1,
+      "name": "zlib-synthetic_binary-level-1",
+      "compression_ratio": 0.3073263168334961,
+      "compression_cost_per_MB": 0.01420685,
+      "startup_cost_seconds": 0.0
+    },
+    "2": {
+      "level": 2,
+      "name": "zlib-synthetic_binary-level-2",
+      "compression_ratio": 0.3036537170410156,
+      "compression_cost_per_MB": 0.018143100000000002,
+      "startup_cost_seconds": 0.0
+    },
+    "3": {
+      "level": 3,
+      "name": "zlib-synthetic_binary-level-3",
+      "compression_ratio": 0.3036537170410156,
+      "compression_cost_per_MB": 0.018474249999999998,
+      "startup_cost_seconds": 0.0
+    }
+  },
+  "compression_profile_status": "measured zlib corpus profile for the named default_file_type",
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.1 (tags/v3.12.1:2305ca5, Dec  7 2023, 22:03:25) [MSC v.1937 64 bit (AMD64)]",
+    "python_executable": "E:\\研究生\\dty\\shiyan_v3\\.venv_route_b\\Scripts\\python.exe"
+  },
+  "output_row_counts": {
+    "baseline_comparison.csv": 4,
+    "heldout_static_training_scores.csv": 72,
+    "ablation_7.csv": 7,
+    "security_requirements.csv": 4,
+    "sensitivity_local_81.csv": 81,
+    "sensitivity_stress_81.csv": 81,
+    "network_sweeps.csv": 92,
+    "content_profile_results.csv": 8,
+    "candidate_traces.csv": 23009,
+    "recovery_calibration_summary.csv": 18
+  },
+  "recovery_bootstrap": {
+    "method": "two-variable OLS with repetition-cluster percentile bootstrap",
+    "replicates": 2000,
+    "seed": 20260710,
+    "model": "elapsed_ns = intercept + beta_byte*file_bytes + mu*fragment_count",
+    "mu_bootstrap_mean_seconds_per_fragment": 9.878545119760258e-07,
+    "mu_ci95_lower_seconds_per_fragment": 8.552881395343931e-07,
+    "mu_ci95_upper_seconds_per_fragment": 1.1270989366009787e-06,
+    "r_squared": 0.9677396217665138,
+    "raw_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\recovery_calibration_raw.csv",
+    "raw_file_sha256": "90f88193a58ba5d969ba0ca325d4930093678951a2d037429e631901136e3df5",
+    "fit_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\mu_fit.json",
+    "fit_file_sha256": "f7367db54cd5fc634aec615e41e5c5a724adfa81ed3fa8d005899d5a8cc16f4c"
+  }
+}

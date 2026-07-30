@@ -1,0 +1,9 @@
+{
+  "error": "Command '['ip', 'netns', 'exec', 'acfe_c', '/usr/local/bin/python', '/workspace/experiments/real_protocol/protocol_endpoint.py', 'client', '--protocol', 'tls', '--cert', '/workspace/results/real_protocol/network/certificates/server-cert.pem', '--file-size', '1048576', '--fragment-size', '65536', '--window', '4', '--run-id', 'baseline_loss_tls_p20_r06', '--trace', '/workspace/results/real_protocol/network/traces/baseline_loss_tls_p20_r06.csv']' timed out after 180 seconds",
+  "file_size_bytes": 1048576,
+  "fragment_size_bytes": 65536,
+  "offered_window": 4,
+  "protocol": "tcp_tls13",
+  "run_id": "baseline_loss_tls_p20_r06",
+  "status": "timeout"
+}

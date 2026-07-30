@@ -1,0 +1,111 @@
+{
+  "schema_version": "route-b-manifest-1.0",
+  "created_utc": "2026-07-12T08:29:59.033053+00:00",
+  "artifacts": {
+    "ablation_7.csv": {
+      "sha256": "b2910d55ff928ca5cc8df232f12a64955ecad1f402e49f0a82a12b26a32869b4",
+      "bytes": 4994
+    },
+    "baseline_comparison.csv": {
+      "sha256": "12eb9814be40921c4b571131c789ac9efc5d887b8941d612ec61f3bfd9a7f6a8",
+      "bytes": 1174
+    },
+    "calibration_statistics.json": {
+      "sha256": "cd4b9cb66f16944ec935d859a61c80bd7e1e52d563a6ac864d9a8772ecef38ca",
+      "bytes": 850
+    },
+    "candidate_traces.csv": {
+      "sha256": "23c38e68881d75e7f8cb2e1362e42714a0a62e7fc30495cebb9c893d80db27ae",
+      "bytes": 12066063
+    },
+    "content_profile_results.csv": {
+      "sha256": "f5c1ad54c17c2bc3b5c9620c780c90038d9179b54035d48a7227ab652819dc81",
+      "bytes": 1442
+    },
+    "figures/ablation_7.png": {
+      "sha256": "4a1a55e74ced73323f2b75e90a1f9d6fda1b27ea231de05d1015d02c35372dd0",
+      "bytes": 55555
+    },
+    "figures/baseline_comparison.png": {
+      "sha256": "c340d4b122afaa780c615ad569343a987e23850e935d0a8a4e560cfa25230ae7",
+      "bytes": 58628
+    },
+    "figures/security_requirements.png": {
+      "sha256": "86078cfaebc3dbbe15456a0c8b738b503e48cedbd89ab21627cef78c97953e2e",
+      "bytes": 55946
+    },
+    "figures/sensitivity_local_81.png": {
+      "sha256": "c630169beab840304fe41f403d0758d7668868b8853fb9d52cbd2e582ae74686",
+      "bytes": 80361
+    },
+    "figures/sensitivity_stress_81.png": {
+      "sha256": "f3c0ec3eb168e8ee0b29523c9f65589ef6e963fd61d31a02a0074da17bbb29ec",
+      "bytes": 68541
+    },
+    "figures/sweep_bandwidth_MBps.png": {
+      "sha256": "c17ab05ef4c7555558f2ead8a4947b26fd40f7fd4742112b4f619f53de0c74b0",
+      "bytes": 65276
+    },
+    "figures/sweep_file_size_mb.png": {
+      "sha256": "0ced069dcce60f3d9239d44d0086663d93ee4c7a7c7d6cf9946f18ac4c2bb572",
+      "bytes": 80356
+    },
+    "figures/sweep_loss_rate.png": {
+      "sha256": "624b6b0fcc4f81c5cd8baf8e30e7c6bffb3cf45c38274dde5634f48ac1ec400d",
+      "bytes": 97297
+    },
+    "figures/sweep_rtt_ms.png": {
+      "sha256": "1e01347f65d3d02e5a073856b10788e1428f432eb97f593e503c4db57a5a1eb3",
+      "bytes": 93571
+    },
+    "heldout_static_training_scores.csv": {
+      "sha256": "0d1cbe0b0ac3a070f41a1d44fd7c29f6e3df8f2cbd02848b393d908baff89f34",
+      "bytes": 2445
+    },
+    "network_sweeps.csv": {
+      "sha256": "433722622e6e153855c480e2e33c350780f2e746bd106cf70c90b48c6b42dc0e",
+      "bytes": 17299
+    },
+    "recovery_calibration_summary.csv": {
+      "sha256": "25871ad59917b64bc6b2060ce01e3a6337fb86fbc954018374268a5589a49c86",
+      "bytes": 1566
+    },
+    "run_config.json": {
+      "sha256": "bd2ea0ca8204ea4cddbbd0fc513072a5efc0f353188d78e109ad2e1f10dd03aa",
+      "bytes": 4932
+    },
+    "run_log.txt": {
+      "sha256": "eb97abc16d9dc6c94d62e412aa89719f03b752c55a535223ba67a7cfbc95c7ae",
+      "bytes": 614
+    },
+    "security_requirements.csv": {
+      "sha256": "0ce71e0faddfd15ff8ecdbf197f252a5ff82396ef1e2472068882c7e24b2ac4f",
+      "bytes": 2941
+    },
+    "sensitivity_local_81.csv": {
+      "sha256": "c589f51e1f020aa4df7df83052baba75341d0b0e4dc95d5a7f6a43522c8efc92",
+      "bytes": 59319
+    },
+    "sensitivity_stress_81.csv": {
+      "sha256": "72a8eef24d1229cbfb5cd189d696e4748cdd2ead2e7da92767dac8da43b6a760",
+      "bytes": 58481
+    }
+  },
+  "sources": {
+    "src/compression.py": "35218c516db668de6a62c2b0290582e5e4dadd3c1df5bb1c4b5b138e2e27eeb0",
+    "src/encryption.py": "cfb25e443db3f2fdd53fb46f771e257c1f33df0514c0daa46f78035053748261",
+    "src/fragmentation.py": "b9469deb8eeb111ef1c237a6fdf20be943b1f28f7ab484353b63d8259eb3f631",
+    "src/transmission.py": "934c6e8d42c15a3bc45cf68fc99475fb395453853349509728aef79ff97705cc",
+    "src/optimizer.py": "c114ac4207ad27f462328d8c6317420b46845ce1b10d3b685d1611e5ab847ea9",
+    "src/route_b_baselines.py": "580f8ed55e1b94902e653e53698464e2099314af5a91b729efce583cf11e30a7",
+    "real_network_test/crypto_adapter.py": "6e7606625be6d7535c97a027e960e3dd43389ca5120f2c7eb592e4cff16c8c94",
+    "experiments/run_route_b_calibration.py": "230b1040b30ec0f111988053956d7badc401375474ec6215b3bb2c5d42676ced",
+    "experiments/run_compression_corpus_calibration.py": "a1d1dd3d018a578baafcd9521a3125377ca161ad310eb5bd66a19bbe0e6cb275",
+    "experiments/run_route_b_experiments.py": "e4138b350406e3c795f69480f3d140b6df4d6c19beb402c560306ac14e634d65",
+    "requirements.txt": "56c8820d39dc9f76d73fd62c837eec5876083dfc95b229c240dde2880dd82d55"
+  },
+  "calibration": {
+    "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\calibration_profiles.json": "f9b8aa15cadef806cb0c1599c621bd6785469227dcf145bfe14e9bb030698c6d",
+    "E:\\研究生\\dty\\shiyan_v3\\results\\compression_corpus_calibration\\compression_profiles.json": "df54acc44a89025dc50bbc9053ceb0da17d44bf80491f93d61777298a50e23d5"
+  }
+}

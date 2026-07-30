@@ -1,0 +1,23 @@
+{
+  "created_at_utc": "2026-07-12T07:06:56.113924+00:00",
+  "seed": 20260712,
+  "inputs": [
+    "data/real_network_test/test_1MB.bin"
+  ],
+  "input_sha256": {
+    "data/real_network_test/test_1MB.bin": "65094f0ed34813e3ab7d082d9d0120a9ecff28fcc62cf3304cadd0d6ed3eba29"
+  },
+  "loss_percent": [
+    0.0,
+    2.0,
+    10.0
+  ],
+  "repetitions": 5,
+  "window": 4,
+  "timeout_seconds": 240,
+  "protocols": [
+    "tcp_tls13",
+    "quic_v1_tls13"
+  ],
+  "pipeline": "zlib -> fragments -> per-fragment SM4 -> reliable stream -> verify/decrypt -> join -> zlib restore"
+}

@@ -1,0 +1,5 @@
+scheme_name,file_path,file_size_bytes,file_size_mb,repeat_count,success_count,recovery_success_rate,transfer_time_seconds_mean,transfer_time_seconds_std,throughput_mbps_mean,retry_count_mean,compression_level,fragment_size,fragment_count,encryption_mode,actual_compression_ratio
+ACFE,E:\研究生\dty\shiyan_v3\data\real_network_test\test_10MB.bin,10485760,10.0,2,2,1.0,0.2861171499826014,0.014607199768439237,293.57046329194975,0,3,4194304,1,SM4-CBC,0.30370254516601564
+ACFE,E:\研究生\dty\shiyan_v3\data\real_network_test\test_1MB.bin,1048576,1.0,2,2,1.0,0.10191849997499958,0.09364908064790997,142.43765941428748,0,3,1048576,1,SM4-CBC,0.3036537170410156
+FCST,E:\研究生\dty\shiyan_v3\data\real_network_test\test_10MB.bin,10485760,10.0,2,2,1.0,0.4242054999922402,0.008568012830490218,197.78902956871917,1,1,65536,50,SM4-CBC,0.30736303329467773
+FCST,E:\研究生\dty\shiyan_v3\data\real_network_test\test_1MB.bin,1048576,1.0,2,2,1.0,0.07361210003728047,0.0058250042270784974,114.3148214079256,0,1,65536,5,SM4-CBC,0.3073263168334961

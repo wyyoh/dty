@@ -1,0 +1,5 @@
+﻿method,fitted_on,total_time_seconds,throughput_mbps,retransmission_seconds,compression_level,fragment_size_bytes,fragment_count,encryption_mode,security_compliant,operational_compliant,delivery_success_probability,file_size_bytes,bandwidth_MBps,rtt_ms,loss_rate,security_requirement,reduction_vs_fixed_percent,candidate_count,evaluated_count,operational_feasible_count,pruned_count
+FixedProfile,predeclared,749.4764638010876,1.1192623658194492,43.85238284575934,1,65536,492,SM4-GCM,True,True,0.9998726838610342,104857600,10.0,50.0,0.02,AEAD,0.0,,,,
+HeldOutBestStatic,train-low-bandwidth;train-balanced;train-clean,391.6725973582719,2.141739824684939,27.50429683796747,2,16384,1944,SM4-CBC-HMAC-SM3,True,True,1.0,104857600,10.0,50.0,0.02,AEAD,47.740507370726114,,,,
+Sequential-CFE,test-scenario-one-pass,388.035393297681,2.161815170701371,43.321434317734436,2,65536,486,SM4-CBC-HMAC-SM3,True,True,0.9998742363992386,104857600,10.0,50.0,0.02,AEAD,48.22580667447532,,,,
+ACFE,test-scenario-global,388.035393297681,2.161815170701371,43.321434317734436,2,65536,486,SM4-CBC-HMAC-SM3,True,True,0.9998742363992386,104857600,10.0,50.0,0.02,AEAD,48.22580667447532,120,72,36,48

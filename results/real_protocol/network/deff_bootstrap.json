@@ -1,0 +1,43 @@
+{
+  "definition": "smallest offered window reaching 95% of bootstrap-sample peak median goodput",
+  "bootstrap_replicates": 10000,
+  "seed": 20260712,
+  "protocols": {
+    "quic_v1_tls13": {
+      "observed_selected_deff": 4,
+      "modal_bootstrap_deff": 4,
+      "observed_selection_probability": 0.3899,
+      "bootstrap_interval_95": [
+        2.0,
+        8.0
+      ],
+      "selection_distribution": {
+        "1": 0.0,
+        "2": 0.352,
+        "4": 0.3899,
+        "8": 0.2537,
+        "16": 0.0044,
+        "32": 0.0,
+        "64": 0.0
+      }
+    },
+    "tcp_tls13": {
+      "observed_selected_deff": 4,
+      "modal_bootstrap_deff": 4,
+      "observed_selection_probability": 0.4158,
+      "bootstrap_interval_95": [
+        2.0,
+        32.0
+      ],
+      "selection_distribution": {
+        "1": 0.0,
+        "2": 0.0332,
+        "4": 0.4158,
+        "8": 0.0802,
+        "16": 0.0835,
+        "32": 0.3767,
+        "64": 0.0106
+      }
+    }
+  }
+}

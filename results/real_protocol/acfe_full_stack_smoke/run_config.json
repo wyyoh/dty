@@ -1,0 +1,23 @@
+{
+  "created_at_utc": "2026-07-12T07:06:16.106396+00:00",
+  "seed": 20260712,
+  "inputs": [
+    "src/transmission.py"
+  ],
+  "input_sha256": {
+    "src/transmission.py": "104a0c4c8909c80dc7bbf0ff1973156dd215dd81f5811b4dfb33ba69fc6467aa"
+  },
+  "loss_percent": [
+    0.0,
+    2.0,
+    10.0
+  ],
+  "repetitions": 5,
+  "window": 4,
+  "timeout_seconds": 120,
+  "protocols": [
+    "tcp_tls13",
+    "quic_v1_tls13"
+  ],
+  "pipeline": "zlib -> fragments -> per-fragment SM4 -> reliable stream -> verify/decrypt -> join -> zlib restore"
+}

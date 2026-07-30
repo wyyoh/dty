@@ -1,0 +1,61 @@
+{
+  "files": {
+    "data/real-000020-tls.bin": {
+      "bytes": 1048576,
+      "sha256": "245a516d81f319dda59970f8e8cf7062d4dfb27e93d88ac009313a772ca606b5"
+    },
+    "data/real-000021-quic.bin": {
+      "bytes": 1048576,
+      "sha256": "f82a74b8fa2f1458ec670163866da4ec07689610a2ab75fc1fd4b402f65c8dc5"
+    },
+    "environment.json": {
+      "bytes": 1301,
+      "sha256": "d4a955a5584486c4c2b92260f5c5000520307393474640cf0aad0f81b31a3392"
+    },
+    "model_metadata.json": {
+      "bytes": 1696,
+      "sha256": "f118e1cc664d90b2ed3742d563a2871e79274755eda0c5fbf51dcb58053cf6cb"
+    },
+    "per_block.csv": {
+      "bytes": 11464,
+      "sha256": "b3d6c1f2ea67a6ed02e0cdc3735bbb6b6f1ab207e2b9e8a6cdac71d10d61a8fe"
+    },
+    "per_transfer.csv": {
+      "bytes": 4897,
+      "sha256": "307e7e090b2d389e462c466f76e07a96d8242ba6262b38c5c15e1efef4a7fdad"
+    },
+    "raw/events.jsonl": {
+      "bytes": 59732,
+      "sha256": "82ea0c3029da9c574ecde2e46ea4379f899d4e239c31cc1e1525d2ac6a6da2d3"
+    },
+    "real/real-000020-tls/received.bin": {
+      "bytes": 1048576,
+      "sha256": "245a516d81f319dda59970f8e8cf7062d4dfb27e93d88ac009313a772ca606b5"
+    },
+    "real/real-000021-quic/received.bin": {
+      "bytes": 1048576,
+      "sha256": "f82a74b8fa2f1458ec670163866da4ec07689610a2ab75fc1fd4b402f65c8dc5"
+    },
+    "real/real-000021-quic/transport/client.qlog.json": {
+      "bytes": 560690,
+      "sha256": "ee9c0261d3db2dd7fa354d248e4d25c4aef621672b72cc62b882fcd4fdad8fe1"
+    },
+    "report.md": {
+      "bytes": 4302,
+      "sha256": "fdc6a32cd589ec43c8cad04b7e5b3f88bc5be229e40c0f48f78329938865528b"
+    },
+    "resolved_config.yaml": {
+      "bytes": 482,
+      "sha256": "ccc5a995aa3ecc123c7d61a4409c9679c89b036ed11216dd288d9f01070a58e6"
+    },
+    "skipped.json": {
+      "bytes": 2,
+      "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+    },
+    "summary.csv": {
+      "bytes": 2672,
+      "sha256": "69e9ff949479c3fe790051bd139ea307ee4746c60745e6102c4488b47ceaddba"
+    }
+  },
+  "run_id": "20260729T131748Z-4d641c38"
+}

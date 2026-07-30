@@ -1,0 +1,14 @@
+{
+  "method": "two-variable OLS with repetition-cluster percentile bootstrap",
+  "replicates": 2000,
+  "seed": 20260710,
+  "model": "elapsed_ns = intercept + beta_byte*file_bytes + mu*fragment_count",
+  "mu_bootstrap_mean_seconds_per_fragment": 9.878545119760258e-07,
+  "mu_ci95_lower_seconds_per_fragment": 8.552881395343931e-07,
+  "mu_ci95_upper_seconds_per_fragment": 1.1270989366009787e-06,
+  "r_squared": 0.9677396217665138,
+  "raw_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\recovery_calibration_raw.csv",
+  "raw_file_sha256": "90f88193a58ba5d969ba0ca325d4930093678951a2d037429e631901136e3df5",
+  "fit_file": "E:\\研究生\\dty\\shiyan_v3\\results\\route_b\\calibration_protocol_final\\mu_fit.json",
+  "fit_file_sha256": "f7367db54cd5fc634aec615e41e5c5a724adfa81ed3fa8d005899d5a8cc16f4c"
+}

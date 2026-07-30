@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sacf-rl"
+version = "0.1.0"
+description = "Safe adaptive compression-fragmentation-cryptography control for weak-network file transfer"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Research-only"}
+authors = [{name = "SACF-RL research team"}]
+dependencies = [
+  "numpy>=2.0,<3",
+  "zstandard>=0.23,<1",
+  "PyYAML>=6,<7",
+  "psutil>=6,<8",
+  "cryptography>=42,<50",
+  "gmssl>=3.2,<4",
+]
+
+[project.optional-dependencies]
+rl = [
+  "torch>=2.6,<3",
+  "gymnasium>=1.0,<2",
+  "stable-baselines3>=2.6,<3",
+  "sb3-contrib>=2.6,<3",
+]
+quic = ["aioquic>=1.2,<2"]
+test = ["pytest>=8,<9", "pytest-asyncio>=0.25,<2"]
+
+[project.scripts]
+sacf-rl = "sacf_rl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["sacf_rl*"]
+
+[tool.setuptools.package-data]
+sacf_rl = ["configs/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "sacf_rl/tests"]
+addopts = "-ra"
+asyncio_mode = "auto"
+

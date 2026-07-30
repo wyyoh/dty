@@ -1,0 +1,387 @@
+\documentclass[UTF8,fontset=windows,twocolumn,10pt]{ctexart}
+\usepackage[a4paper,top=2.4cm,bottom=2.4cm,left=2.0cm,right=2.0cm,columnsep=0.72cm]{geometry}
+\usepackage{fontspec}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,array}
+\usepackage{caption}
+\usepackage{stfloats}
+\usepackage{balance}
+\setmainfont{Times New Roman}
+\setCJKmainfont{SimSun}
+\captionsetup[figure]{font=small,labelsep=quad}
+\captionsetup[table]{font=small,labelsep=quad,position=top}
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0pt}
+\linespread{1.05}
+\pagestyle{plain}
+\begin{document}
+\twocolumn[{
+\begin{center}
+{\zihao{3}\heiti 弱网环境下的压缩-分片-加密协同优化方法\par}
+\vspace{0.5em}
+{\zihao{5} 作者姓名1，作者姓名2\par}
+{\zihao{5} （1. 作者单位，省市 邮政编码；2. 作者单位，省市 邮政编码）\par}
+\vspace{0.5em}
+\begin{minipage}{0.94\textwidth}
+{\zihao{5}\heiti 摘\quad 要：}{\zihao{5} 针对弱网环境下敏感文件安全传输中时延高、丢包多和带宽受限问题，提出一种压缩-分片-加密协同优化方法ACFE。该方法在SM4安全等级约束下，联合建模压缩、分片、加密、传输重传和接收恢复开销，并枚举选择总时延最小的策略。仿真结果表明，ACFE在中大文件、高丢包和高RTT场景下可降低端到端传输时延并保持安全合规。\par}
+{\zihao{5}\heiti 关键词：}{\zihao{5} 弱网传输；安全文件传输；压缩优化；分片优化；国密算法；协同优化\par}
+{\zihao{5} 中图分类号：TP393\quad 文献标志码：A\quad doi: 待补充\par}
+{\zihao{5} 通信作者：待补充，邮箱：待补充\par}
+{\zihao{5} 基金项目：待补充\par}
+\vspace{0.6em}
+\begin{center}{\zihao{3}\bfseries Collaborative optimization of compression, fragmentation and encryption for weak-network transmission\par}\end{center}
+\begin{center}{\zihao{5} AUTHOR Name1, AUTHOR Name2\par}\end{center}
+\begin{center}{\zihao{5} 1. Affiliation, City Postcode, China; 2. Affiliation, City Postcode, China\par}\end{center}
+{\zihao{5}\bfseries Abstract: }{\zihao{5} A security-constrained adaptive compression-fragmentation-encryption method is proposed for secure file transfer in weak networks. The method models compression, fragment management, encryption, transmission, retransmission and receiver recovery delay, and selects the minimum-delay SM4-based strategy under the required security level. Simulations show reduced end-to-end delay for medium and large files under high loss and high RTT.\par}
+{\zihao{5}\bfseries Keywords: }{\zihao{5} weak-network transmission, secure file transfer, compression optimization, fragmentation optimization, SM4, collaborative optimization\par}
+\end{minipage}
+\vspace{1.0em}
+\end{center}
+}]
+\section*{0 引言}
+随着移动办公、远程运维、边缘计算和应急通信的快速发展，数据文件的安全传输常常面临弱网环境文件传输通常处于可用带宽受限、往返时延（RTT）增大、随机丢包频繁且链路抖动明显的弱网条件[1-2]。特别是在新一代电子公文系统跨部门、跨地区、跨业务、跨网络（“四跨”）协同场景下，电子公文等敏感数据的可靠传输已成为关键需求。相比普通数据传输，安全文件传输还需要承担压缩、分片和加密等额外处理开销。若采用固定压缩等级、固定分片大小和固定加密模式，在低丢包场景下尚可，但在高RTT或高丢包链路中易出现重传代价高、吞吐率不稳定和安全开销不可控的问题。
+
+尽管TCP/TLS与QUIC等通用安全传输协议在可靠传输、连接建立和丢包恢复方面具有成熟机制[3-5]，但其优化重点主要位于传输层或会话层，对应用层文件规模、压缩收益、分片粒度与国密安全等级之间的耦合关系刻画不足[6]。进一步提升弱网安全传输性能面临以下主要挑战：一是压缩收益与文件类型、规模强相关，高压缩虽能减少传输量，但计算开销对小文件可能得不偿失；二是分片大小需同时权衡RTT累积开销与单片重传代价，在高丢包场景下尤为敏感；三是加密模式选择必须严格满足业务安全等级要求，不能单纯以计算速度排序；四是如何将压缩、分片和加密三者统一建模，实现跨模块协同决策。
+
+因此，在弱网环境下实现高效的安全文件传输，亟需同时应对带宽受限、时延增大、丢包频繁以及密码计算开销等多重约束。然而，现有方案大多将压缩、分片与加密视为独立模块，难以在动态网络条件下实现整体性能最优。针对上述问题，需要一种能够根据文件规模、网络状态和安全需求，联合优化压缩等级、分片粒度和加密配置的协同自适应方案，以最小化端到端总传输时延，同时满足国密安全约束。
+
+\section*{1 相关工作}
+\subsection*{1.1 现存工作}
+弱网环境下安全传输优化研究主要沿传输协议层优化、分片粒度优化和密码实现优化三条路径展开。
+
+传输协议层优化方面，TCP/TLS提供可靠传输与加密基础，而QUIC通过集成TLS握手、多路复用、改进的丢包检测和拥塞控制，显著降低了连接建立时延和队头阻塞问题[3-5]。Kyratzis等基于ns-3对LTE网络中QUIC与TCP进行对比，发现QUIC在良好或中等条件下优势明显，但在较差链路下性能差异缩小[1]。Amet等从实时网络角度评估QUIC，指出其低时延能力和数据报扩展具有场景价值[2]。Perna等对HTTP/3的实测研究表明，其收益具有明显场景依赖性[6]。国内研究中，朱龙薇等提出端网协同的传输层自适应框架，强调传统分层体系缺乏根据应用需求和网络状态自主调整的能力[7]。这些工作显著改善了传输层行为，但通常不直接处理应用层压缩等级、分片粒度和SM4加密模式的联合选择。
+
+分片粒度优化方面，Han等提出APS（Adaptive Packet Sizing）方法，利用机器学习预测最优包大小，说明固定MTU或简单jumbo frame并不总能取得最小流完成时间，包大小会影响ACK返回、拥塞窗口增长、丢包重传和总体完成时间[8]。Lenders等在有损网络中研究分片转发策略，指出合理的分片恢复机制能够缓解资源受限网络中的传输问题[9]。这些研究共同揭示，分片大小不是简单的数据切割参数，而是与RTT、丢包概率、重传粒度和缓冲消耗相互耦合的关键变量。
+
+密码实现优化方面，研究聚焦SM4、SM3等国密算法的计算效率与实现安全。Kwon等对SM4在AVR、RISC-V和ARM处理器上的优化实现进行研究，说明寄存器调度、指令选择和SIMD并行可显著降低单位字节计算成本[10]。Xu等提出面向块密码的SIMD高吞吐优化技术，其SM4实现达到较高性能[11]。RFC 8998定义了SM系列算法与TLS 1.3的结合方式（TLS\_SM4\_GCM\_SM3等）[12]。在行业应用中，孙超远等研究了基于国密算法的动车组车载数据安全传输方案，徐金晶将SM3等国密算法应用于铁路视频监控系统[13-14]。这些工作说明SM4/SM3的计算开销可被度量和优化，但较少讨论如何在弱网动态条件下将其与压缩、分片策略进行联动。
+
+上述工作为弱网传输和安全加密提供了重要基础，但仍存在不足。首先，TCP/TLS、QUIC和HTTP/3主要处理传输层或会话层机制，并不直接决定应用层数据是否压缩、采用何种分片粒度以及在不同SM4模式之间如何选择。其次，多路径或业务层优化通常侧重链路选择、流调度或视频码率控制，对文件级安全传输中的“压缩收益-分片重传-加密开销”三者耦合考虑不足。再次，SM4实现优化主要回答“如何更快或更安全地执行密码算法”，但较少讨论在弱网状态变化时如何把加密模式选择与压缩、分片策略联动起来。
+
+要使上述问题得到改善，主要挑战在于三方面。其一，压缩等级与文件规模相关：高压缩能够减少传输数据量，但会增加CPU耗时，且对小文件收益有限。其二，分片大小与丢包率、RTT同时相关：小分片可降低单次重传数据量，却会增加分片数量、元数据处理和RTT累积；大分片减少分片数量，但在丢包时单次重传代价更高。其三，加密模式必须受安全等级约束，不能仅按照耗时最小选择。
+
+\subsection*{1.2 本文工作}
+为解决上述问题本文提出基于安全约束的压缩-分片-加密协同传输优化方法ACFE（AdaptiveCompression-Fragmentation-Encryption）。该方法以文件大小、带宽、RTT、丢包率和安全需求等级为输入，在压缩等级、分片大小和加密模式构成的候选空间中枚举策略；若某一加密模式安全等级低于用户要求，则直接过滤；对于可行策略，进一步计算压缩耗时、分片开销、加密耗时、正常传输耗时、期望重传开销和接收端恢复开销，最终选择总时延最小的策略。本文工作主要包括：
+
+1.建立包含压缩耗时、分片开销、加密耗时、正常传输耗时、期望重传开销和接收端恢复开销的总时延模型。
+
+2.设计安全约束下的联合搜索算法，对压缩等级、分片大小和SM4模式进行协同选择。
+
+3.构建固定配置、TCP/TLS、QUIC、调优基线和消融方案，比较ACFE在不同丢包率、文件大小、RTT和安全等级下的表现。
+
+\section*{2 压缩-分片-加密协同优化模型}
+\subsection*{2.1 总时延模型}
+为了刻画弱网环境下安全文件传输过程中的端到端性能开销，本文建立统一总时延模型。设待传输原始文件大小为 $S$，链路带宽为 $B$，往返时延为 $R$，网络丢包率为 $p$。在给定压缩等级 $l$、分片大小 $f$ 与加密模式 $m$ 的条件下，系统总时延定义为发送端计算开销、链路传输开销、弱网重传开销以及接收端恢复开销之和：
+
+\begin{equation}
+T_{\mathrm{total}}=T_{\mathrm{comp}}+T_{\mathrm{frag}}+T_{\mathrm{enc}}+T_{\mathrm{tx}}+T_{\mathrm{retx}}+T_{\mathrm{rec}}
+\end{equation}
+其中，$T_{\mathrm{comp}}$ 表示压缩耗时，$T_{\mathrm{frag}}$ 表示分片管理开销，$T_{\mathrm{enc}}$ 表示加密处理时间，$T_{\mathrm{tx}}$ 表示基础网络传输时间，$T_{\mathrm{retx}}$ 表示弱网环境下的期望重传时间，$T_{\mathrm{rec}}$ 表示接收端解密、验签与数据重组恢复开销。
+
+\subsection*{2.2 压缩与分片模型}
+在压缩阶段，ACFE系统根据文件属性与网络状态动态选择压缩等级。设压缩等级集合为 $L=\{0,1,2,3\}$，分别对应不压缩、轻量压缩、中等压缩与强压缩。不同压缩等级对应不同压缩率 $r_l$、单位数据压缩成本 $c_l$ 与固定启动开销 $b_l$。压缩后文件大小表示为：
+
+\begin{equation}
+S_c=r_l S
+\end{equation}
+其中，$0<r_l\le 1$。压缩等级越高，通常能够获得更低的压缩率，但计算代价随之增加。压缩耗时建模为：
+
+\begin{equation}
+T_{\mathrm{comp}}(l,S)=c_l S+b_l
+\end{equation}
+该模型由单位数据处理时间与算法初始化成本两部分组成，能够描述不同压缩算法在文件规模变化条件下的实际计算行为。
+
+压缩完成后，系统执行动态分片处理。设分片大小为 $f$，从4 KB、16 KB、64 KB、256 KB、1 MB和4 MB中选择。则压缩后文件被划分为 $n$ 个数据分片。分片数和分片管理开销表示为：
+
+\begin{equation}
+n=\left\lceil\frac{S_c}{f}\right\rceil
+\end{equation}
+\begin{equation}
+T_{\mathrm{frag}}=n c_f
+\end{equation}
+其中，$c_f$ 为单个分片平均管理成本。分片大小直接影响后续网络传输特性：较大分片能够减少RTT相关控制开销，但单次丢包后的重传代价更高。
+
+\subsection*{2.3 加密与安全约束}
+在安全处理阶段，本文采用四种国密配置模式：SM4-CTR、SM4-CBC、SM4-GCM以及SM4-CBC-SM3。不同模式在安全特性、认证能力及计算开销上存在显著差异。本文将安全等级映射为三级结构，并为每种加密模式赋予对应的安全等级 $q_m$，如表1所示。
+
+\begin{table*}[!t]
+\centering
+\caption{安全等级与加密模式映射}
+\small
+\begin{tabularx}{\textwidth}{p{0.13\textwidth}p{0.16\textwidth}XX}
+\toprule
+安全等级 & 典型加密配置 & 主要安全特性 & 计算开销特征 \\
+\midrule
+Level 1 & SM4-CTR & 提供基础机密性保护，支持流式并行加密 & 计算开销较低，适用于低时延场景 \\
+Level 2 & SM4-CBC、SM4-GCM & 提供机密性与完整性保护，GCM具备认证加密能力 & 存在额外认证或串行计算开销 \\
+Level 3 & SM4-CBC-SM3 & 提供高等级机密性、完整性与摘要验签能力 & 计算与验证成本最高，适用于高安全需求场景 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+设加密模式 $m$ 对应单位加密成本 $e_m$，用户要求的最低安全等级为 $L_{\mathrm{req}}$。若某模式的 $q_m<L_{\mathrm{req}}$，则该策略被视为不可行，直接从候选策略空间中剪枝。加密过程的计算耗时定义为：
+
+\begin{equation}
+T_{\mathrm{enc}}=e_m S_c
+\end{equation}
+其中，$S_c$ 为压缩后的文件大小。该公式仅考虑数据主体的加密开销，认证标签、填充等附加开销已在传输与重传模型中通过头部参数体现。
+
+\subsection*{2.4 传输与接收模型}
+网络传输与接收端处理是影响端到端时延的关键环节。本文综合考虑正常传输开销、弱网环境下的期望重传开销以及接收端的恢复处理开销。
+
+设压缩后文件大小为 $S_c$，分片大小为 $f$，分片数量为 $n$。则正常传输时延 $T_{\mathrm{tx}}$ 定义为数据传输时间与分片级往返时延开销之和：
+
+\begin{equation}
+T_{\mathrm{tx}}=\frac{S_c}{B}+\alpha nR
+\end{equation}
+其中，$B$ 为链路可用带宽，$R$ 为往返时延，$\alpha$ 为RTT折算系数，默认取0.05，用于避免将每个分片均按完整RTT串行计算而过度放大时延。
+
+在丢包率为 $p$ 的独立随机丢包模型下，每个分片丢失后需进行重传。本文采用期望重传模型，期望重传时延 $T_{\mathrm{retx}}$ 可近似表示为：
+
+\begin{equation}
+T_{\mathrm{retx}}=p n\left(\frac{f}{B}+\alpha R\right)
+\end{equation}
+该公式假设每个分片以概率 $p$ 丢失，并进行一次重传。分片越小，单次重传代价越低，但分片数量 $n$ 增多会使总体重传概率上升；分片越大，单次重传代价越高，但 $n$ 减小。
+
+接收端恢复开销 $T_{\mathrm{rec}}$ 包括分片重组、解密、验签以及最终文件恢复等处理，其建模为单个分片的平均恢复成本 $c_r$ 与分片数量的乘积：
+
+\begin{equation}
+T_{\mathrm{rec}}=n c_r(q_m)
+\end{equation}
+其中，$c_r$ 为单个分片的平均恢复成本，通过接收端基准测试获得，并随加密模式的安全等级变化。默认取值为：Level 1下1.000 ms/分片，Level 2下2.000 ms/分片，Level 3下3.000 ms/分片。
+
+\subsection*{2.5 小结}
+本章建立了弱网环境下压缩-分片-加密协同优化的端到端总时延模型，系统性地刻画了各模块之间的耦合关系。通过引入安全等级硬约束和多维度时延分解，模型能够为不同网络状态和安全需求提供理论支撑。下一章将基于该模型设计具体的协同优化算法，实现候选策略空间的高效搜索与最优决策
+
+\section*{3 ACFE协同优化算法}
+\subsection*{3.1 候选策略空间}
+基于第1章建立的端到端总时延模型，本文设计了ACFE（Adaptive Compression-Fragmentation-Encryption）协同优化算法。该算法能够在安全等级约束下，通过枚举搜索实现压缩等级、分片大小和加密模式的联合最优选择。其执行流程如图1所示。
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.96\linewidth]{figures/image1.png}
+\caption{ACFE协同优化执行流程}
+\end{figure}
+
+ACFE算法的核心思想是将多模块优化转化为统一时延驱动的离散策略搜索问题。候选策略由三元组 $(l,f,m)$ 构成，其中 $l$ 为压缩等级，$f$ 为分片大小，$m$ 为SM4加密模式。
+
+压缩等级候选集合为 $L$，分片大小候选集合为 $F$，加密模式候选集合为 $M$。完整搜索空间大小为：
+
+\begin{equation}
+|\Omega|=|L|\,|F|\,|M|=4\times 6\times 4=96
+\end{equation}
+\subsection*{3.2 安全约束剪枝}
+为满足业务安全需求，ACFE首先执行安全约束剪枝。对于每个候选策略 $(l,f,m)$，若其对应的安全等级 $q_m<L_{\mathrm{req}}$，则直接将其从候选集合中过滤。
+
+\subsection*{3.3 时延估计与最优策略选择}
+对剪枝后的可行策略集合，算法依次调用第1章定义的时延模型计算各策略的总时延 $T_{\mathrm{total}}$。最终选择使总时延最小的策略 $m^{*}$ 作为输出。优化目标可形式化表述为：
+
+\begin{equation}
+m^{*}=\arg\min_{(l,f,m)\in\Omega,\;q_m\ge L_{\mathrm{req}}} T_{\mathrm{total}}(l,f,m)
+\end{equation}
+由于候选空间规模较小（96种），直接枚举搜索的计算开销极低（毫秒级），便于在线决策。同时，完整枚举结果可保留，便于后续分析不同场景下策略的选择规律。
+
+\subsection*{3.4 算法特点与优势}
+与传统单一模块优化或贪心策略相比，ACFE具有以下优势：
+
+协同性：通过统一时延模型同时考虑压缩收益、分片重传代价与加密开销，避免局部最优。
+
+约束感知：安全等级作为硬约束，确保合规性。
+
+可解释性：枚举机制使得最优策略的选择过程透明，便于分析“为何选择该组合”。
+
+轻量高效：不依赖复杂启发式参数或机器学习模型，易于工程实现和实验复现。
+
+\section*{4 实验设计}
+\subsection*{4.1 实验环境与参数设置}
+本文实验采用Python实现端到端时延仿真模型，所有参数与第1章模型一致。默认实验场景为：文件大小100 MB，链路带宽10 MB/s，往返时延50 ms，丢包率2%，安全需求等级Level 2。
+
+\begin{table}[!t]
+\centering
+\caption{主要实验参数}
+\small
+\begin{tabularx}{\linewidth}{lXX}
+\toprule
+参数类别 & 取值范围 & 默认值 \\
+\midrule
+文件大小 & 1 KB \textasciitilde{} 1 GB & 100 MB \\
+带宽 & 1 \textasciitilde{} 20 MB/s & 10 MB/s \\
+RTT & 10 \textasciitilde{} 300 ms & 50 ms \\
+丢包率 & 0 \textasciitilde{} 5\% & 2\% \\
+压缩等级 & 0,1,2,3 & - \\
+分片大小 & 4 KB, 16 KB, 64 KB, 256 KB, 1 MB, 4 MB & - \\
+加密模式 & SM4-CTR, SM4-CBC, SM4-GCM, SM4-CBC-SM3 & - \\
+安全等级 & Level 1, 2, 3 & Level 2 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection*{4.2 对比方案}
+ACFE：本文提出的协同优化算法。
+
+FCST：固定配置安全传输（压缩等级1、分片64 KB、固定加密模式）。
+
+TTT：传统TCP/TLS抽象模型。
+
+QST：QUIC安全传输抽象模型。
+
+Only-Compression / Only-Fragmentation / Only-Encryption：消融实验方案。
+
+\subsection*{4.3 评价指标}
+总传输时延 $T_{\mathrm{total}}$、有效吞吐率（原始文件大小/$T_{\mathrm{total}}$）、重传开销以及策略选择合理性。
+
+\section*{5 实验结果与分析}
+\subsection*{5.1 丢包率对传输时延的影响}
+固定文件大小100 MB、带宽10 MB/s、RTT 50 ms，改变丢包率 $p$ 从0\%到30\%。实验结果如图2所示。
+
+ACFE 在各丢包率下均保持最低时延，且曲线最为平缓。当丢包率从 0\% 升至 30\% 时，ACFE 的时延仅从 6.26 s 增至 7.88 s（增幅约 25.9\%），而 FCST 从 12.57 s 增至 35.52 s（增幅约 182.6\%）。这是因为 ACFE 始终选择最大分片（4 MB）和强压缩（等级 3），将总分片数控制在 12 个以内，丢包仅影响少量分片的重传开销；而 FCST 固定使用 64 KB 分片共 1360 个分片，丢包导致大量分片重传，RTT 累积开销急剧放大。
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.96\linewidth]{figures/image2.png}
+\caption{丢包率与传输时延关系}
+\end{figure}
+
+\subsection*{5.2 文件大小对传输时延的影响}
+大文件场景（50 MB至1 GB）：ACFE的时延增长斜率明显低于其他方案。在1 GB文件下，ACFE相比FCST降低了约52\%的传输时间，主要得益于强压缩（$r_l=0.45$）大幅减少传输数据量，同时大分片（4 MB）减少了分片管理与RTT开销。
+
+小文件场景（1 KB \textasciitilde{} 10 MB）：ACFE 与基线方案的差距缩小，在极小文件（\textless{}100 KB）上甚至略有劣势。这是因为小文件压缩收益有限，而压缩启动开销和分片处理开销占比上升。ACFE 在此时自适应选择低压缩等级和小分片，避免了过度优化。
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.96\linewidth]{figures/image3.png}
+\caption{大文件大小与传输时延关系}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=0.96\linewidth]{figures/image4.png}
+\caption{小文件大小与传输时延关系}
+\end{figure}
+
+\subsection*{5.3 RTT 对传输时延的影响}
+固定其他参数，改变 RTT 从 10 ms 到 300 ms。ACFE 通过动态选择较大分片，有效控制了分片批次数量导致的 RTT 累积，在高 RTT 场景下优势最为显著。
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/image5.png}
+\caption{RTT与传输时延关系}
+\end{figure*}
+
+\subsection*{5.4 安全等级对传输时延的影响}
+随着安全等级从Level 1提升至Level 3，ACFE总时延略有增加，但在Level 3下仍显著优于固定配置方案。这得益于安全约束剪枝机制：系统仅在满足 $q_m\ge L_{\mathrm{req}}$ 的子空间中搜索最优策略。
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/image6.png}
+\caption{安全等级与传输时延关系}
+\end{figure*}
+
+\subsection*{5.5 消融实验}
+在默认场景下，ACFE 的总时延为 6.37 s，显著优于三个消融方案（见表2和图6）。这充分证明了压缩、分片、加密三者协同优化的必要性，单一模块优化难以达到全局最优。
+
+\begin{table}[!t]
+\centering
+\caption{默认场景消融实验结果}
+\small
+\begin{tabularx}{\linewidth}{lccc}
+\toprule
+方案 & 总时延 (s) & 吞吐率 (Mbps) & 重传开销 (s) \\
+\midrule
+ACFE & 6.37 & 131.7 & 0.11 \\
+Only-Compression & 8.87 & 94.6 & 0.81 \\
+Only-Fragmentation & 9.38 & 89.4 & 0.20 \\
+Only-Encryption & 14.10 & 59.5 & 1.53 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.78\textwidth]{figures/image7.png}
+\caption{消融实验传输时延对比}
+\end{figure*}
+
+\subsection*{5.6 策略选择分析}
+\begin{table*}[!t]
+\centering
+\caption{ACFE在典型场景下的最优策略}
+\small
+\begin{tabularx}{\textwidth}{p{0.13\textwidth}p{0.08\textwidth}p{0.08\textwidth}p{0.10\textwidth}p{0.11\textwidth}X}
+\toprule
+场景 & 压缩等级 & 压缩率 & 分片大小 & 加密模式 & 主要原因 \\
+\midrule
+默认场景 (100MB) & 3 & 0.45 & 4 MB & SM4-CBC & 平衡压缩收益与重传开销 \\
+高丢包 & 3 & 0.45 & 4 MB & SM4-CBC & 减少分片数量，降低重传概率 \\
+高 RTT & 3 & 0.45 & 4 MB & SM4-CBC & 减少 RTT 批次累积 \\
+高安全等级 & 3 & 0.45 & 4 MB & SM4-GCM & 满足 Level 3 约束下的最优选择 \\
+小文件 & 0\textasciitilde{}1 & 0.85\textasciitilde{}1.0 & 256 KB & SM4-CBC & 避免高压缩启动开销 \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\section*{6 参数标定与实验环境}
+为验证传输模型中两个关键参数 $\alpha$ 与 $c_r$ 的取值合理性，本节在典型网络与硬件环境下进行了标定实验。
+
+实验环境：硬件平台为Intel i5-14600KF (3.50 GHz)、32 GB DDR5 RAM、Windows 11系统。网络仿真参数为带宽10 MB/s，RTT分别设为50 ms与100 ms。分片设置采用64 KB和256 KB至1 MB，流水线深度为10。
+
+\subsection*{6.1 RTT 折算系数 的标定}
+$\alpha$ 反映流水线传输中每个分片分摊的协议开销比例，其工程近似值约为0.05。为验证该常数近似的合理性，我们变化分片数量（15至60），测量传输总时延 $T_{\mathrm{obs}}$，并计算等效系数：
+
+\begin{equation}
+\alpha_{\mathrm{eq}}=\frac{T_{\mathrm{obs}}-S_c/B}{nR}
+\end{equation}
+其中，$T_{\mathrm{obs}}-S_c/B$ 为协议开销（总时延减去纯带宽串行传输时间）。
+
+实验结果表明，在典型大分片场景下，$\alpha$ 均值分别为0.0416（RTT=50 ms）与0.0505（RTT=100 ms），均与模型默认值0.05高度吻合。$\alpha$ 对RTT变化不敏感，随 $n$ 增大呈现小幅波动。
+
+\subsection*{6.2 单分片恢复成本 的标定}
+$c_r$ 表示接收端对单个分片进行解密、验签及重组所需的平均时间，其取值主要取决于安全等级对应的加密算法复杂度。
+
+Level 1（SM4-CTR）：实测0.955 ms/分片，默认值1.000 ms/分片，偏差4.5\%；
+
+Level 2（SM4-GCM）：实测1.906 ms/分片，默认值2.000 ms/分片，偏差4.7\%；
+
+Level 3（SM4-CBC-SM3）：实测2.862 ms/分片，默认值3.000 ms/分片，偏差4.6\%。
+
+三个安全等级的 $c_r$ 比例约为1:2:3，与各加密模式的计算复杂度一致。此外，$c_r$ 随分片大小变化微弱，可近似视为仅与安全等级相关的常数。
+
+\subsection*{6.3 参数标定结论}
+综合上述实验结果：
+
+$\alpha=0.05$ 在 $n\ge 20$ 的典型场景下与实测均值（0.0416至0.0505）高度吻合，且对RTT变化不敏感，可作为协议层常数使用。
+
+$c_r$ 的实测值与默认值偏差小于5\%，比例关系1:2:3符合加密算法复杂度排序，验证了默认值的合理性。
+
+两个参数的标定结果均表明，模型对参数取值具有较好的鲁棒性，为后续的传输策略优化提供了可靠的参数基础。
+
+\section*{7 局限性}
+本文仍存在若干局限。第一，仿真模型对TCP/TLS和QUIC进行了抽象化处理，未完整实现拥塞控制、拥塞窗口演化、ACK延迟和队头阻塞等协议细节，因此结果更适合说明应用层策略趋势，而不能替代真实协议栈评测。第二，压缩率和加密开销采用经验参数，虽然进行了敏感性分析，但不同文件类型和硬件平台上的实际成本可能不同。第三，真实网络验证仅在localhost和小规模文件上完成，尚未覆盖真实无线链路、跨地域链路和多并发传输。第四，本文将安全等级离散化为Level1至Level3，便于实验复现，但尚未细化密钥管理、身份认证和抗重放等完整安全协议要求。后续工作可引入tc/netem或真实弱网测试床，结合实际SM4硬件加速能力，对ACFE进行更严格验证。
+
+\section*{8 结论}
+本文针对弱网环境下安全传输效率下降问题，提出了基于安全约束的压缩-分片-SM4协同传输优化方法ACFE。该方法在满足用户安全等级要求的前提下，联合搜索压缩等级、分片大小和加密模式，并以总传输时延最小为目标选择策略。仿真实验表明，ACFE在中大文件、高丢包和高RTT场景中具有较好的时延和吞吐表现；消融实验说明其优势来自压缩、分片和加密的协同作用，而非单一模块优化。横向对比结果显示，ACFE相较未调优FCST、TCP/TLS和QUIC具有明显优势；与调优后的协议抽象方案相比，优势缩小但仍保持较低时延。真实网络验证进一步表明，ACFE在10MB文件传输中能够降低实际传输时间，但在1MB小文件中固定配置可能更快。总体而言，ACFE适用于中大文件、弱网和国产密码安全约束并存的应用层安全传输场景
+
+\begin{thebibliography}{99}
+\setlength{\itemsep}{0pt}
+\bibitem{ref1} Kyratzis A I, Cottis P G. QUIC vs TCP: A Performance Evaluation over LTE with NS-3[J]. Communications and Network, 2022, 14(1): 12-22.
+\bibitem{ref2} Amet M, Thomas L, Song Y Q. A Performance Evaluation of QUIC in Real-Time Networks[C]//Proceedings of the 32nd International Conference on Real-Time Networks and Systems, 2024: 255-265.
+\bibitem{ref3} Iyengar J, Thomson M. QUIC: A UDP-Based Multiplexed and Secure Transport[S]. RFC 9000, 2021.
+\bibitem{ref4} Thomson M, Turner S. Using TLS to Secure QUIC[S]. RFC 9001, 2021.
+\bibitem{ref5} Iyengar J, Swett I. QUIC Loss Detection and Congestion Control[S]. RFC 9002, 2021.
+\bibitem{ref6} Perna G, Trevisan M, Giordano D, et al. A first look at HTTP/3 adoption and performance[J]. Computer Communications, 2022, 187: 115-124.
+\bibitem{ref7} 朱龙薇, 蒋胜, 饶明佺, 等. 端网协同的传输层自适应创新框架设计[J]. 电信科学, 2026.
+\bibitem{ref8} Han F, Li Q, Zhou J, et al. APS: Adaptive Packet Sizing for Efficient End-to-End Network Transmission[C]//IEEE/ACM International Symposium on Quality of Service, 2022.
+\bibitem{ref9} Lenders M S, Schmidt T C, Wählisch M. Fragment Forwarding in Lossy Networks[J]. IEEE Access, 2021, 9: 143969-143987.
+\bibitem{ref10} Kwon H, Kim H, Eum S, et al. Optimized Implementation of SM4 on AVR Microcontrollers, RISC-V Processors, and ARM Processors[J]. IEEE Access, 2022, 10: 80225-80233.
+\bibitem{ref11} Xu R, Xiang Z, Lin D, et al. High-throughput block cipher implementations with SIMD[J]. Journal of Information Security and Applications, 2022, 70: 103333.
+\bibitem{ref12} Yang P, Lee P, Shen Y, et al. ShangMi (SM) Cipher Suites for TLS 1.3[S]. RFC 8998, 2021.
+\bibitem{ref13} 孙超远, 张惟皎, 王辉, 等. 基于国密算法的动车组车载数据安全传输方案研究[J]. 铁路计算机应用, 2024, 33(9): 6-11.
+\bibitem{ref14} 徐金晶. 基于国密算法的铁路综合视频监控系统网络安全方案研究[J]. 铁路计算机应用, 2024, 33(10): 41-45.
+\end{thebibliography}
+
+\section*{作者简介}
+姓名（出生年-），性别，学位，单位职称，主要研究方向。
+\balance
+\end{document}

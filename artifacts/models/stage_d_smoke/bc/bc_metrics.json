@@ -1,0 +1,11 @@
+{
+  "action_schema_hash": "9cbdaf292bcf0d5634b247a3000ddba7ea1a517a00122795fca6043dbdc8af45",
+  "seed": 20260729,
+  "state_schema_hash": "d7ad5c24641703d57b70272284bd7d3e6d802b2fba7555ec321bdd1090e2c255",
+  "training_records": 24,
+  "validation_accuracy": 1.0,
+  "validation_cross_entropy": 0.9100666046142578,
+  "validation_legal_rate": 1.0,
+  "validation_mean_predicted_cost": 2.830017428725112,
+  "validation_records": 6
+}
