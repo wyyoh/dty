@@ -57,6 +57,14 @@ class SafeController:
         if self.mode is ControllerMode.RL_ONLY and not test_only:
             raise ValueError("rl_only mode is restricted to explicit test-only runs")
 
+    def reset(self, policy: DecisionPolicy | None = None) -> None:
+        """Clear all session-scoped guard and policy history."""
+
+        self.risk_guard.reset()
+        reset = getattr(policy, "reset", None)
+        if callable(reset):
+            reset()
+
     def decide(
         self,
         snapshot: TelemetrySnapshot,
@@ -139,4 +147,3 @@ class SafeController:
             tuple(dict.fromkeys(reasons)),
             mask.copy(),
         )
-

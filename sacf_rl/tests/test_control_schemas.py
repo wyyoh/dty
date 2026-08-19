@@ -58,11 +58,21 @@ def test_state_is_fixed_float32_with_padding_and_missing_mask() -> None:
 def test_state_schema_and_normalization_round_trip(tmp_path: Path) -> None:
     builder = StateBuilder()
     builder.fit([snapshot(goodput_bps=1e6), snapshot(goodput_bps=2e6, srtt_ms=None)])
+    assert builder.is_fitted
+    assert not builder.is_frozen
+    builder.freeze()
+    assert builder.is_frozen
+    with pytest.raises(RuntimeError, match="frozen"):
+        builder.fit([snapshot()])
+    with pytest.raises(ValueError, match="read-only"):
+        builder.mean[0] = 1.0
     path = tmp_path / "state-schema.json"
     builder.save(path)
     loaded = StateBuilder.load(path)
     assert loaded.schema_hash == builder.schema_hash
     assert loaded.stats_hash == builder.stats_hash
+    assert loaded.is_fitted and loaded.is_frozen
+    assert loaded.clone().stats_hash == loaded.stats_hash
     assert np.array_equal(loaded.build([snapshot()]), builder.build([snapshot()]))
 
 
@@ -87,4 +97,3 @@ def test_action_codec_rejects_invalid_ids_and_tuples() -> None:
         codec.decode(len(codec))
     with pytest.raises(ValueError):
         codec.encode(5, 4096, ApplicationCryptoProfile.NONE)
-

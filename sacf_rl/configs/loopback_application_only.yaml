@@ -1,0 +1,42 @@
+# Test-only local data-plane validation. This configuration is not evidence of
+# peer authentication, forward secrecy, a real transfer, or weak-network performance.
+schema_version: 2
+seed: 20260729
+superblock_size: 4194304
+fragment_sizes:
+  - 4096
+  - 16384
+  - 65536
+  - 262144
+  - 1048576
+  - 4194304
+compression_levels:
+  0: 0
+  1: 1
+  2: 6
+  3: 15
+security_policy:
+  name: loopback-application-only-test
+  required_combined:
+    confidentiality: true
+    data_integrity: true
+    data_authentication: true
+    peer_authentication: false
+    forward_secrecy: false
+    tag_bits: 128
+  required_application:
+    confidentiality: true
+    data_integrity: true
+    data_authentication: true
+    peer_authentication: false
+    forward_secrecy: false
+    tag_bits: 128
+  allowed_application_profiles:
+    - SM4_CBC_HMAC_SM3
+    - AES_256_GCM
+    - MOCK_AEAD
+  allowed_transport_profiles:
+    - NONE
+  allow_test_crypto: false
+decision_cooldown_blocks: 1
+max_memory_mib: 256

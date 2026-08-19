@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import ipaddress
+import os
 from pathlib import Path
+import secrets
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -17,6 +19,23 @@ from cryptography.x509.oid import NameOID
 class CertificatePaths:
     certificate: Path
     private_key: Path
+
+
+def _write_private_key(path: Path, payload: bytes) -> None:
+    """Publish a private key from a mode-0600 temporary file."""
+
+    temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def generate_localhost_certificate(directory: str | Path) -> CertificatePaths:
@@ -46,12 +65,12 @@ def generate_localhost_certificate(directory: str | Path) -> CertificatePaths:
     certificate_path = output / "localhost-cert.pem"
     key_path = output / "localhost-key.pem"
     certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(
+    _write_private_key(
+        key_path,
         key.private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption(),
-        )
+        ),
     )
     return CertificatePaths(certificate_path, key_path)
-

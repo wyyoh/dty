@@ -28,6 +28,10 @@ results/real_network_received/
 **/received.bin
 **/certificates/server-key.pem
 **/certificates/server-cert.pem
+**/localhost-key.pem
+**/.transfer-key
+**/.client-ready
+**/.profile-start
 
 # Redundant archive: the unpacked reproducibility package is versioned.
 output/**/*.zip

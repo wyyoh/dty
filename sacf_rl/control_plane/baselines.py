@@ -127,9 +127,15 @@ class ACFETeacherPolicy:
         wire_payload = remaining * ratio
         fragment_count = max(1, math.ceil(wire_payload / action.fragment_size))
         wire_bytes = wire_payload + fragment_count * 480
-        goodput = snapshot.goodput_bps or snapshot.bandwidth_estimate_bps or 5_000_000.0
-        loss = min(snapshot.loss_rate or 0.0, 0.95)
-        network_s = wire_bytes * 8 / max(goodput, 1.0) / max(1.0 - loss, 0.05)
+        measured_goodput = snapshot.goodput_bps
+        if measured_goodput is not None:
+            # Goodput already includes recovery and loss. Applying (1-loss) again
+            # would charge the same observed impairment twice.
+            network_s = wire_bytes * 8 / max(measured_goodput, 1.0)
+        else:
+            raw_capacity = snapshot.bandwidth_estimate_bps or 5_000_000.0
+            loss = min(snapshot.loss_rate or 0.0, 0.95)
+            network_s = wire_bytes * 8 / max(raw_capacity, 1.0) / max(1.0 - loss, 0.05)
         compression_mib_s = {0: math.inf, 1: 120.0, 2: 60.0, 3: 25.0}[action.compression_id]
         compression_s = 0.0 if math.isinf(compression_mib_s) else remaining / (1024 * 1024) / compression_mib_s
         crypto_mib_s = self._crypto_throughput_mib(action.crypto_profile)

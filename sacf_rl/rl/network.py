@@ -25,6 +25,19 @@ class NetworkConditions:
 
 
 @dataclass(frozen=True, slots=True)
+class WeightedNetworkConditions:
+    """Time-weighted conditions over an actual simulated interval."""
+
+    duration_s: float
+    bandwidth_mbps: float
+    delay_ms: float
+    loss_rate: float
+    jitter_ms: float
+    reorder_rate: float
+    duplicate_rate: float
+
+
+@dataclass(frozen=True, slots=True)
 class NetworkSegment:
     start_s: float
     end_s: float
@@ -70,6 +83,61 @@ class NetworkProfile:
             cursor = segment_end
         return cursor - start_s
 
+    def serialization_duration(self, bits: float, start_s: float) -> float:
+        """Integrate raw link serialization without folding loss into capacity.
+
+        Packet loss, duplication, congestion-window limits, and recovery are
+        modeled by the protocol layer.  Keeping raw link capacity separate avoids
+        counting loss once as reduced bandwidth and again as retransmitted packets.
+        """
+
+        if bits < 0 or start_s < 0:
+            raise ValueError("bits and start_s must be non-negative")
+        remaining = float(bits)
+        cursor = float(start_s)
+        while remaining > 1e-9:
+            conditions = self.conditions_at(cursor)
+            raw_bps = conditions.bandwidth_mbps * 1_000_000
+            segment_end = next((segment.end_s for segment in self.segments if cursor < segment.end_s), None)
+            if segment_end is None:
+                return cursor - start_s + remaining / raw_bps
+            available_time = max(segment_end - cursor, 0.0)
+            capacity = raw_bps * available_time
+            if remaining <= capacity or available_time == 0:
+                return cursor - start_s + remaining / raw_bps
+            remaining -= capacity
+            cursor = segment_end
+        return cursor - start_s
+
+    def average_conditions(self, start_s: float, end_s: float) -> WeightedNetworkConditions:
+        """Return time-weighted telemetry, including intervals past trace end."""
+
+        if start_s < 0 or end_s <= start_s:
+            raise ValueError("condition interval must satisfy 0 <= start_s < end_s")
+        cursor = float(start_s)
+        totals = [0.0] * 6
+        while cursor < end_s - 1e-12:
+            conditions = self.conditions_at(cursor)
+            segment_end = next((segment.end_s for segment in self.segments if cursor < segment.end_s), end_s)
+            chunk_end = min(float(segment_end), end_s)
+            if chunk_end <= cursor:
+                chunk_end = end_s
+            weight = chunk_end - cursor
+            values = (
+                conditions.bandwidth_mbps,
+                conditions.delay_ms,
+                conditions.loss_rate,
+                conditions.jitter_ms,
+                conditions.reorder_rate,
+                conditions.duplicate_rate,
+            )
+            for index, value in enumerate(values):
+                totals[index] += value * weight
+            cursor = chunk_end
+        duration = end_s - start_s
+        averages = [value / duration for value in totals]
+        return WeightedNetworkConditions(duration, *averages)
+
 
 def _number(raw: Mapping[str, Any], key: str, minimum: float, maximum: float | None = None) -> float:
     value = raw.get(key)
@@ -114,4 +182,3 @@ def load_network_profiles(path: str | Path) -> dict[str, NetworkProfile]:
     if missing:
         raise ValueError(f"required network profiles missing: {sorted(missing)}")
     return profiles
-

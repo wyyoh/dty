@@ -13,7 +13,7 @@ import numpy as np
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
 
 
-STATE_SCHEMA_VERSION = 1
+STATE_SCHEMA_VERSION = 2
 FEATURE_NAMES = (
     "progress_ratio",
     "ack_ratio",
@@ -26,6 +26,12 @@ FEATURE_NAMES = (
     "loss_rate",
     "reorder_rate",
     "duplicate_rate",
+    "log_retransmissions",
+    "log_timeout_count",
+    "log_pto_count",
+    "transport_tcp_tls",
+    "transport_quic_tls",
+    "backend_surrogate",
     "log_cwnd_bytes",
     "log_bytes_in_flight",
     "log_pacing_rate_bps",
@@ -83,6 +89,12 @@ def _features(snapshot: TelemetrySnapshot) -> tuple[np.ndarray, np.ndarray]:
         snapshot.loss_rate,
         snapshot.reorder_rate,
         snapshot.duplicate_rate,
+        _log(snapshot.retransmissions),
+        _log(snapshot.timeout_count),
+        _log(snapshot.pto_count),
+        float("tcp" in snapshot.transport.lower() and "tls" in snapshot.transport.lower()),
+        float("quic" in snapshot.transport.lower()),
+        float(snapshot.backend.lower() in {"surrogate", "simulation", "simulated"}),
         _log(snapshot.cwnd_bytes),
         _log(snapshot.bytes_in_flight),
         _log(snapshot.pacing_rate_bps),
@@ -115,9 +127,14 @@ class StateBuilder:
         history_length: int = 8,
         mean: Sequence[float] | None = None,
         std: Sequence[float] | None = None,
+        *,
+        fitted: bool | None = None,
+        frozen: bool = False,
     ) -> None:
         if history_length < 1:
             raise ValueError("history_length must be positive")
+        if (mean is None) != (std is None):
+            raise ValueError("normalization mean and std must be supplied together")
         self.history_length = history_length
         count = len(FEATURE_NAMES)
         self.mean = np.zeros(count, dtype=np.float32) if mean is None else np.asarray(mean, dtype=np.float32)
@@ -126,6 +143,42 @@ class StateBuilder:
             raise ValueError("normalization vectors do not match feature schema")
         if np.any(~np.isfinite(self.mean)) or np.any(~np.isfinite(self.std)) or np.any(self.std <= 0):
             raise ValueError("normalization stats must be finite with positive std")
+        self._fitted = (mean is not None) if fitted is None else bool(fitted)
+        self._frozen = bool(frozen)
+        if self._frozen:
+            self.mean.setflags(write=False)
+            self.std.setflags(write=False)
+
+    @property
+    def is_fitted(self) -> bool:
+        """Whether the statistics were explicitly estimated or supplied."""
+
+        return self._fitted
+
+    @property
+    def is_frozen(self) -> bool:
+        """Whether subsequent fitting is prohibited."""
+
+        return self._frozen
+
+    def freeze(self) -> "StateBuilder":
+        """Freeze normalization statistics before dataset creation or training."""
+
+        self._frozen = True
+        self.mean.setflags(write=False)
+        self.std.setflags(write=False)
+        return self
+
+    def clone(self, *, frozen: bool | None = None) -> "StateBuilder":
+        """Create an independent builder with identical schema and statistics."""
+
+        return StateBuilder(
+            self.history_length,
+            self.mean.copy(),
+            self.std.copy(),
+            fitted=self._fitted,
+            frozen=self._frozen if frozen is None else frozen,
+        )
 
     @property
     def observation_size(self) -> int:
@@ -148,6 +201,8 @@ class StateBuilder:
     def fit(self, snapshots: Iterable[TelemetrySnapshot]) -> None:
         """Fit mean/std using only present values; missing values retain neutral stats."""
 
+        if self._frozen:
+            raise RuntimeError("normalization statistics are frozen")
         rows: list[np.ndarray] = []
         masks: list[np.ndarray] = []
         for snapshot in snapshots:
@@ -168,6 +223,7 @@ class StateBuilder:
                 stds[index] = deviation if deviation > 1e-6 else 1.0
         self.mean = means
         self.std = stds
+        self._fitted = True
 
     def build(self, history: Sequence[TelemetrySnapshot]) -> np.ndarray:
         """Return chronological normalized values followed by missing masks."""
@@ -199,6 +255,8 @@ class StateBuilder:
             "features": list(FEATURE_NAMES),
             "mean": self.mean.tolist(),
             "std": self.std.tolist(),
+            "fitted": self._fitted,
+            "frozen": self._frozen,
             "schema_hash": self.schema_hash,
             "stats_hash": self.stats_hash,
         }
@@ -211,8 +269,13 @@ class StateBuilder:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
         if raw.get("version") != STATE_SCHEMA_VERSION or tuple(raw.get("features", ())) != FEATURE_NAMES:
             raise ValueError("state schema version or feature order mismatch")
-        builder = cls(raw["history_length"], raw["mean"], raw["std"])
+        builder = cls(
+            raw["history_length"],
+            raw["mean"],
+            raw["std"],
+            fitted=bool(raw.get("fitted", True)),
+            frozen=bool(raw.get("frozen", True)),
+        )
         if raw.get("schema_hash") != builder.schema_hash or raw.get("stats_hash") != builder.stats_hash:
             raise ValueError("state schema or normalization hash mismatch")
         return builder
-

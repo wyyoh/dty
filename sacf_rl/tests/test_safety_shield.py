@@ -6,6 +6,7 @@ import pytest
 from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.safety import NoLegalActionError, SafetyContext, SafetyShield
 from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
+from sacf_rl.security import SecurityCapabilities, SecurityPolicy, TransportSecurityEvidence
 
 
 @pytest.fixture
@@ -16,8 +17,8 @@ def codec() -> ActionCodec:
 def context(codec: ActionCodec, **overrides: object) -> SafetyContext:
     fallback = codec.encode(1, 65536, ApplicationCryptoProfile.AES_256_GCM)
     values: dict[str, object] = {
-        "required_security_level": 3,
-        "minimum_tag_bits": 128,
+        "security_policy": SecurityPolicy.application_only_test(),
+        "transport_evidence": TransportSecurityEvidence.none("unit-test"),
         "allowed_compression_ids": frozenset({0, 1, 2, 3}),
         "at_superblock_boundary": True,
         "proposed_key_epoch": 0,
@@ -30,7 +31,6 @@ def context(codec: ActionCodec, **overrides: object) -> SafetyContext:
         "current_action_id": None,
         "fallback_action_id": fallback,
         "real_experiment": True,
-        "transport_profile": TransportSecurityProfile.TLS13,
         "transport_profile_locked": True,
     }
     values.update(overrides)
@@ -95,6 +95,38 @@ def test_zero_mask_aborts_when_fallback_is_not_hard_safe(codec: ActionCodec) -> 
 
 def test_mock_can_only_be_legal_in_non_real_test_context(codec: ActionCodec) -> None:
     mock = codec.encode(1, 65536, ApplicationCryptoProfile.MOCK_AEAD)
-    result = SafetyShield(codec).evaluate(mock, context(codec, real_experiment=False))
+    result = SafetyShield(codec).evaluate(
+        mock,
+        context(
+            codec,
+            real_experiment=False,
+            security_policy=SecurityPolicy.application_only_test(allow_mock=True),
+        ),
+    )
     assert result.legal
 
+
+def test_test_only_transport_evidence_is_masked_in_real_execution(codec: ActionCodec) -> None:
+    aes = codec.encode(1, 65536, ApplicationCryptoProfile.AES_256_GCM)
+    evidence = TransportSecurityEvidence.for_test_only(
+        profile=TransportSecurityProfile.TLS13,
+        capabilities=SecurityCapabilities(
+            confidentiality=True,
+            data_integrity=True,
+            data_authentication=True,
+            peer_authentication=True,
+            forward_secrecy=True,
+            tag_bits=128,
+        ),
+    )
+    result = SafetyShield(codec).evaluate(
+        aes,
+        context(
+            codec,
+            security_policy=SecurityPolicy.verified_transport_default(),
+            transport_evidence=evidence,
+            real_experiment=True,
+        ),
+    )
+    assert not result.legal
+    assert "transport_scope" in result.failed_conditions
