@@ -55,18 +55,18 @@ All seven configured profiles were applied for their full durations at the
 remediation baseline. The evidence root is:
 
 ```text
-/root/research/dty/artifacts/netem_validation/1a6e09b
+/root/research/dty/artifacts/netem_validation/c4e2946
 ```
 
 | profile | configured segments | observed elapsed time | result |
 |---|---:|---:|---|
-| stable_good | 1 | 60.56 s | PASS |
-| stable_weak | 1 | 60.44 s | PASS |
-| bandwidth_drop | 3 | 50.45 s | PASS |
-| rtt_spike | 3 | 45.47 s | PASS |
-| burst_loss | 3 | 43.42 s | PASS |
-| recovery | 2 | 40.39 s | PASS |
-| mixed_mobile | 5 | 55.55 s | PASS |
+| stable_good | 1 | 60.34 s | PASS |
+| stable_weak | 1 | 60.40 s | PASS |
+| bandwidth_drop | 3 | 50.40 s | PASS |
+| rtt_spike | 3 | 45.38 s | PASS |
+| burst_loss | 3 | 43.35 s | PASS |
+| recovery | 2 | 40.41 s | PASS |
+| mixed_mobile | 5 | 55.41 s | PASS |
 
 The 18 segment records contain deterministic directional seeds, both router
 egress qdisc attestations, active probes, and verified topology cleanup. The
@@ -77,6 +77,14 @@ logic and its label are defined in
 [`validate_wsl2_netem_profiles.py`](../scripts/validate_wsl2_netem_profiles.py#L109-L249)
 and
 [`validate_wsl2_netem_profiles.py`](../scripts/validate_wsl2_netem_profiles.py#L260-L316).
+
+The active probe is connectivity evidence only. Nine of the 18 ping segments
+reported 26 WSL clock-regression warnings, so their RTT values are excluded
+from quantitative delay claims. In addition, `qdisc_after.txt` records the
+post-cleanup namespace inventory, not a direct post-cleanup `tc qdisc` dump.
+The no-residue conclusion is supported by the registered cleanup link probes
+and a separate live namespace/veth/root-qdisc check. These limits do not alter
+the seeded qdisc capability result.
 
 ## Three-namespace data path
 
@@ -256,10 +264,10 @@ identity
 |---|---|---|
 | WSL2 preflight and dependency checks | completed through `1a6e09b` | Linux-native clone `/root/research/dty` |
 | seeded-netem toolchain | completed | pinned `tc` path and SHA-256 above |
-| seven-profile full-duration capability validation | completed, 7/7 PASS and 18/18 segments | `artifacts/netem_validation/1a6e09b/summary.json` |
+| seven-profile full-duration capability validation | completed at telemetry-v3 training commit, 7/7 PASS and 18/18 segments | `artifacts/netem_validation/c4e2946/summary.json`, SHA-256 `17508ba614da754e8a1b3c800869f4bb4d4167644dd7e5c27eb17c8f88b5ae10` |
 | historical BC/PPO v2 freeze | archived; incompatible with telemetry v3 | `artifacts/models/frozen/bc-ppo` |
-| telemetry v3 BC/PPO training/freezing | pending after the v3 commit | new content-addressed freeze root |
-| final evaluation-code commit | pending telemetry-v3 commit | clean Git commit to be recorded by all later runs |
+| telemetry v3 BC/PPO training/freezing | completed at clean `c4e294671d95ed7e196caab3139d4877e2e02c5c` | `artifacts/models/frozen/bc-ppo-v3`, BC/PPO actual-load audit PASS |
+| final evaluation-code commit | pending the formal CQL-lineage hardening commit containing this audit | clean Git commit to be recorded by all later runs |
 | seven-profile validation against final evaluation commit | pending rerun | new commit-bound validation root |
 | FCST TLS/QUIC smoke | completed at `1a6e09b` as protocol-function evidence | `artifacts/smoke-matrix/fcst-protocol-1a6e09b` |
 | historical 100 MiB Guarded/PPO diagnostics | completed at `1a6e09b`; v2 telemetry, all fallback, excluded from claims/training | two `guarded-ppo-*-1a6e09b` roots |
@@ -273,11 +281,12 @@ identity
 | native-Linux replication | pending follow-up | separate native-Linux result class |
 
 The freeze created at `62ccefa` uses telemetry schema v2. It remains immutable
-historical evidence and is rejected by v3 loaders. Telemetry v3 changes the
-feature order, dimensions, missing-value pattern, and normalization domain;
-BC/PPO normalization, models and OOD evidence must therefore be regenerated.
-Formal CQL collection and matrix execution remain blocked until that new
-freeze is complete.
+historical evidence and is rejected by v3 loaders. The replacement freeze at
+`c4e294671d95ed7e196caab3139d4877e2e02c5c` uses telemetry schema v3, exact-16
+features, K=8, observation size 256 and one shared frozen normalization state.
+BC, PPO and the PPO OOD detector have been loaded through the real-client
+loader. Formal CQL collection now waits only for the clean evaluation commit,
+its full regression, the seven-profile revalidation and the protocol smokes.
 
 ## Reproducible command sequence
 

@@ -72,7 +72,7 @@ to FCST. The collection uses `secure_random` transfer keys and the real
 three-namespace TLS/QUIC runner. This dataset is training-only and remains
 excluded from held-out evaluation.
 
-`scripts/export_effective_transitions.py` accepts only the first completed
+Formal export (`--require-complete-matrix`) accepts only the first completed
 immutable attempt for each task. It requires:
 
 - `linux_three_namespace_netem` scope and `linux_netns_veth_tc_netem` execution;
@@ -83,14 +83,27 @@ immutable attempt for each task. It requires:
 - complete transport security evidence;
 - zero security, illegal-action, hash, and authentication failures;
 - a manifested `transitions.jsonl` with canonical task/transition identities;
-- one common action/state/statistics/reward binding across all exported rows.
+- one common action/state/statistics/reward binding across all exported rows;
+- registered, hash-matching `full_matrix_plan.json`, `selection_scope.json`,
+  `resolved_config.json`, and empty `skipped.json`;
+- exact coverage of the 288-task BC/OfflinePPO/Shadow Cartesian plan;
+- contiguous transitions from block 0 through one successful terminal row,
+  with the planned superblock count and continuous next state/mask;
+- complete, exact netem segment exposure for the 12 contract tasks combining
+  `bandwidth_drop`/`rtt_spike`, TLS/QUIC, 48 MiB incompressible content, and
+  the three behavior methods.
 
-The exporter writes a dataset SHA-256 and a manifest that enumerates every
-contributing attempt
-([`export_effective_transitions.py`](../scripts/export_effective_transitions.py#L77-L269)).
+The exporter writes a dataset SHA-256 and a canonical manifest that enumerates
+every contributing attempt and binds the dynamic-exposure contract.
 The exporter rejects missing and failed collection tasks instead of converting
 them into training rows. The 288-transfer collection requires complete
 expected coverage before export.
+
+After a formal export succeeds, treat its source run root as immutable. Do not
+resume, retry, finalize or otherwise rewrite that root. Training, evaluation
+authorization and authorized model resolution each re-read the registered
+source manifest and attempt files; any later source-tree change invalidates the
+candidate lineage.
 
 ## Algorithm trace
 
@@ -312,10 +325,36 @@ artifacts produced at commit
 
 These values are not valid telemetry-v3 inputs. The v3 freeze receives a new
 state-schema hash, state-statistics hash, model hashes and OOD identity after
-retraining. The CQL candidate model, split manifest, CQL OOD detector, artifact manifest,
-TLS authorization, QUIC authorization, joint evidence, gate configuration, and
-active-candidate hashes are pending. Record them from the generated registry
-and run artifacts when those stages complete; no values are preassigned.
+retraining.
+
+## Verified telemetry-v3 BC/PPO freeze
+
+The Linux-native training run completed at clean commit
+`c4e294671d95ed7e196caab3139d4877e2e02c5c` with seed `20260729`.
+The real client loader successfully deserialized BC, MaskablePPO and the PPO
+OOD detector. PPO completed 100,352 environment steps; the requested 100,000
+budget is rounded to the next complete `4 environments x 128 steps` rollout.
+
+| binding | SHA-256 |
+|---|---|
+| action schema (168 actions) | `9cbdaf292bcf0d5634b247a3000ddba7ea1a517a00122795fca6043dbdc8af45` |
+| state schema v3 (16 features, K=8, observation 256) | `36ecabdf12a1716904bf277f629b7800465e34bfe658439d17fb22863542a7d3` |
+| shared frozen state statistics | `ac7ba6c4d75ccb04e5763a1450312abec76214eb9b2221523b394786620abaf4` |
+| BC primary model | `0862a30d1a4ca51422aa23d6eee415870e30756724aa270b0c8c5967626bb0d7` |
+| BC split manifest | `770fda7ee81a689774d0c8322d2736a963defe0f65dc1663d35b19249399fde3` |
+| BC freeze manifest | `a9eccb9c792eb15aaa98987e235846b6cdf4e974af45607cbbd5cd2be51ff916` |
+| BC no-reward objective schema | `6242c9c8edc681d90186f954f96ca3d79c81b6fcbaf061e1fc7086736a00761d` |
+| PPO primary model | `3f61e2c9f0cf1847daf01b436c3131215e537d080a86f435ca50bdaf4b3f7e9a` |
+| PPO split manifest | `d1bfbcb1b9f7ef09f10751caa021b4fde60499b3a398038215a56931a3564458` |
+| PPO freeze manifest | `a193cf75e69441ad9c0638458612b3d3d85fa09e40d986a8f769da0d2470007e` |
+| PPO OOD detector identity | `a8e34568ee78a5e1358cd6e17e53442fa5ebda20450e939253edea43f20bfdd0` |
+| PPO surrogate reward schema | `9321e33d1323118f2c56184a0cb1e62d23e1691005d501d5e01c44f12cb15e13` |
+
+PPO was trained independently; it was not initialized from BC. The two models
+share the same frozen normalization statistics. The CQL candidate model,
+split, CQL OOD detector, artifact manifest, TLS/QUIC authorizations, joint
+evidence, gate and active-candidate hashes remain pending and must be recorded
+from their generated artifacts.
 
 ## Reproducible CQL sequence
 
@@ -334,12 +373,14 @@ with identical bindings if interrupted:
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply \
+  --timeout-s 300 \
   --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
   --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply --resume --retry-failed \
+  --timeout-s 300 \
   --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
   --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 ```
@@ -351,17 +392,26 @@ export. Then export and train:
 python scripts/export_effective_transitions.py \
   --run-root artifacts/cql-training/run-001 \
   --output artifacts/cql-training/transitions.jsonl \
-  --methods BC OfflinePPO Shadow
+  --methods BC OfflinePPO Shadow \
+  --require-complete-matrix
 
 python -m sacf_rl offline-learn \
   --trajectories artifacts/cql-training/transitions.jsonl \
+  --trajectory-manifest artifacts/cql-training/transitions.jsonl.manifest.json \
+  --require-formal-export \
   --state-schema artifacts/models/frozen/bc-ppo-v3/ppo/state_schema.json \
   --registry-root artifacts/models/frozen/candidate-registry \
+  --minimum-records 1224 \
   --epochs 100 --seed 20260729 --timeout-s 1800
 ```
 
-Record `<candidate-id>` from `offline-learn`. Issue and retain one immutable
-authorization per transport:
+`offline-learn` revalidates the dataset, canonical manifest, registered source
+run, plan artifacts, effective attempts, and transition-file hashes. It copies
+the manifest into the candidate directory and binds its hash through training
+configuration, split, model metadata, and the final freeze artifact set.
+Candidate evaluation authorization fails closed when this lineage is absent or
+changed. Record `<candidate-id>` from `offline-learn`, then issue and retain one
+immutable authorization per transport:
 
 ```bash
 python -m sacf_rl offline-authorize-evaluation \
@@ -379,6 +429,7 @@ Use the printed hashes exactly once for their matching roots:
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_candidate_evaluation.yaml \
   --output artifacts/candidate-eval/tls --apply --only-transport tls \
+  --timeout-s 300 \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <candidate-id> \
   --candidate-evaluation-authorization-hash <tls-authorization-hash>
@@ -386,6 +437,7 @@ python -m sacf_rl linux-netem \
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_candidate_evaluation.yaml \
   --output artifacts/candidate-eval/quic --apply --only-transport quic \
+  --timeout-s 300 \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <candidate-id> \
   --candidate-evaluation-authorization-hash <quic-authorization-hash>

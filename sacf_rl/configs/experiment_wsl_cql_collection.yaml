@@ -4,7 +4,7 @@ seed: 20260729
 domain_label: in_domain
 repetitions: 1
 superblock_size: 4194304
-file_sizes_mib: [1, 4, 10, 16]
+file_sizes_mib: [1, 4, 10, 48]
 data_types: [compressible, mixed, incompressible]
 network_profiles: [stable_good, stable_weak, bandwidth_drop, rtt_spike]
 methods: [BC, OfflinePPO, Shadow]
@@ -20,7 +20,7 @@ scenario_domains:
     1: in_domain
     4: in_domain
     10: in_domain
-    16: in_domain
+    48: in_domain
   precedence: extrapolation_over_held_out_over_in_domain
 analysis_only:
   methods: [Oracle]
@@ -36,5 +36,15 @@ real_protocols:
   execution_scope: linux_netem
   methods: [BC, OfflinePPO, Shadow]
   transports: [tls, quic]
-  file_sizes_mib: [1, 4, 10, 16]
+  file_sizes_mib: [1, 4, 10, 48]
   data_types: [compressible, mixed, incompressible]
+
+formal_transition_export:
+  dynamic_exposure_contract:
+    profiles: [bandwidth_drop, rtt_spike]
+    transports: [tls, quic]
+    file_sizes_mib: [48]
+    data_types: [incompressible]
+    methods: [BC, OfflinePPO, Shadow]
+    require_profile_exposure_complete: true
+    require_exact_segment_sets: true

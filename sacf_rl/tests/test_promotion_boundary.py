@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import threading
 
 import pytest
 import numpy as np
@@ -241,6 +242,40 @@ def test_candidate_evaluation_authorization_is_explicit_scoped_and_not_deploymen
             transport="tls",
             explicit_authorization=True,
         )
+    with pytest.raises(PermissionError, match="formal complete-matrix"):
+        registry.authorize_candidate_evaluation(
+            candidate_id,
+            execution_scope=CANDIDATE_EVALUATION_SCOPE,
+            domain_label=CANDIDATE_EVALUATION_DOMAIN,
+            transport="tls",
+            explicit_authorization=True,
+        )
+
+    from sacf_rl.online.learner import train_conservative_offline_q
+    from sacf_rl.tests.formal_lineage_fixture import registered_formal_manifest_for_records
+    from sacf_rl.tests.test_online_shadow import trajectory
+
+    records = [trajectory(index) for index in range(6)]
+    candidate_id, directory = registry.allocate_directory()
+    metadata = train_conservative_offline_q(
+        records,
+        directory,
+        threading.Event(),
+        epochs=1,
+        trajectory_manifest=registered_formal_manifest_for_records(
+            records,
+            tmp_path / "formal-training-source",
+        ),
+    )
+    registry.register_candidate(
+        candidate_id,
+        directory,
+        action_schema_hash=str(metadata["action_schema_hash"]),
+        state_schema_hash=str(metadata["state_schema_hash"]),
+        state_stats_hash=str(metadata["state_stats_hash"]),
+        reward_schema_hash=str(metadata["reward_schema_hash"]),
+        metadata=metadata,
+    )
     authorization = registry.authorize_candidate_evaluation(
         candidate_id,
         execution_scope=CANDIDATE_EVALUATION_SCOPE,

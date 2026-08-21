@@ -147,6 +147,7 @@ are long enough to expose every planned network segment; the joint bundle has
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_candidate_evaluation.yaml \
   --output artifacts/candidate-eval/tls --apply --only-transport tls \
+  --timeout-s 300 \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <candidate-id> \
   --candidate-evaluation-authorization-hash <tls-hash>
@@ -154,6 +155,7 @@ sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-ne
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_candidate_evaluation.yaml \
   --output artifacts/candidate-eval/quic --apply --only-transport quic \
+  --timeout-s 300 \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <candidate-id> \
   --candidate-evaluation-authorization-hash <quic-hash>
@@ -170,9 +172,13 @@ python -m sacf_rl offline-build-bundle \
   --output artifacts/candidate-eval/evaluation-bundle.json
 ```
 
+Each evaluation task must have exactly one successful `attempt-0000`; do not
+use `--retry-failed` on either promotion-evidence root. Preserve any failed
+root and run the complete transport scope again under a new output root.
 The builder fully verifies each immutable root, requires identical candidate,
-code, config, split, evaluator, and pinned-FCST bindings, rejects duplicate
-condition pairs, and domain-hashes the child run manifests. The bundle then
+code, config, split, evaluator, pinned-FCST, project/security and timeout
+bindings, rejects duplicate condition pairs, and domain-hashes the child run
+manifests. The bundle then
 passes through `offline-gate` and the evidence-specific manual
 `offline-promote` command. General deployment continues to require ACTIVE.
 

@@ -225,17 +225,23 @@ class OfflineQPolicy:
         if metadata.get("ood_detector_hash") != ood_detector.detector_hash:
             raise ValueError("offline candidate OOD detector hash mismatch")
         freeze = verify_model_freeze_manifest(directory)
+        expected_freeze_bindings = {
+            "action_schema_hash": codec.schema_hash,
+            "state_schema_hash": resolved_builder.schema_hash,
+            "state_stats_hash": resolved_builder.stats_hash,
+            "reward_schema_hash": self.reward_schema_hash,
+            "split_manifest_hash": str(split_manifest_hash),
+        }
+        trajectory_manifest_hash = metadata.get("trajectory_manifest_hash")
+        if trajectory_manifest_hash is not None:
+            expected_freeze_bindings["trajectory_manifest_hash"] = str(
+                trajectory_manifest_hash
+            )
         if (
             freeze.algorithm != "discrete_cql"
             or freeze.primary_artifact != path.name
             or freeze.primary_artifact_sha256 != candidate_model_hash
-            or freeze.bindings != {
-                "action_schema_hash": codec.schema_hash,
-                "state_schema_hash": resolved_builder.schema_hash,
-                "state_stats_hash": resolved_builder.stats_hash,
-                "reward_schema_hash": self.reward_schema_hash,
-                "split_manifest_hash": str(split_manifest_hash),
-            }
+            or freeze.bindings != expected_freeze_bindings
             or metadata.get("provenance") != freeze.provenance
         ):
             raise ValueError("offline candidate freeze manifest binding mismatch")

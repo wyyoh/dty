@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import threading
 
 import pytest
 
+from sacf_rl.common.config import default_config_path, load_project_config
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.state import StateBuilder
@@ -15,6 +17,10 @@ from sacf_rl.experiments.matrix_artifacts import (
     atomic_write_csv,
     atomic_write_json,
     atomic_write_text,
+)
+from sacf_rl.experiments.linux_netem_runner import (
+    _bind_project_snapshot_to_plan,
+    _project_config_snapshot,
 )
 from sacf_rl.experiments.matrix_plan import ConditionSpec, build_matrix_plan, domain_hash
 from sacf_rl.online.evidence import canonical_json_bytes
@@ -30,6 +36,7 @@ from sacf_rl.online.registry import (
     CandidateRegistry,
     CandidateStatus,
 )
+from sacf_rl.tests.formal_lineage_fixture import registered_formal_manifest_for_records
 from sacf_rl.tests.test_online_shadow import trajectory
 
 
@@ -273,7 +280,10 @@ def _write_controlled_run(
     registry: CandidateRegistry,
     candidate_id: str,
     authorizations: dict[str, object],
-    transport: str | None = None,
+    transport: str,
+    condition_count: int = 12,
+    timeout_s: float = 300.0,
+    condition_identity_transport: str | None = None,
 ) -> None:
     root.mkdir()
     journal = AttemptJournal(root)
@@ -282,24 +292,22 @@ def _write_controlled_run(
     identity = StateBuilder()
     git_commit = "a" * 40
     config_hash = "b" * 64
+    identity_transport = condition_identity_transport or transport
     conditions = tuple(
         ConditionSpec(
-            scenario_id=(
-                f"held-out-{transport or ('tls' if index % 2 == 0 else 'quic')}-"
-                f"scenario-{index:02d}"
-            ),
+            scenario_id=f"held-out-{identity_transport}-scenario-{index:02d}",
             condition_hash=hashlib.sha256(
-                f"condition:{transport or ('tls' if index % 2 == 0 else 'quic')}:{index}".encode()
+                f"condition:{identity_transport}:{index}".encode()
             ).hexdigest(),
             network_profile="promotion_holdout",
-            transport=transport or ("tls" if index % 2 == 0 else "quic"),
+            transport=transport,
             file_size_mib=4,
             data_type="binary",
             repetition=index,
             comparison_seed=9000 + index,
             domain_label=CANDIDATE_EVALUATION_DOMAIN,
         )
-        for index in range(20)
+        for index in range(condition_count)
     )
     plan = build_matrix_plan(
         conditions,
@@ -324,13 +332,17 @@ def _write_controlled_run(
         },
         method_authorization_hashes={
             "FCST": None,
-            "OfflineQ": (
-                getattr(authorizations[transport], "authorization_hash")
-                if transport is not None
-                else None
-            ),
+            "OfflineQ": getattr(authorizations[transport], "authorization_hash"),
         },
+        timeout_s=timeout_s,
     )
+    project_path = default_config_path().resolve()
+    project_snapshot = _project_config_snapshot(
+        load_project_config(project_path),
+        source_path=project_path,
+        explicit=False,
+    )
+    plan = _bind_project_snapshot_to_plan(plan, project_snapshot)
     atomic_write_json(root / "full_matrix_plan.json", plan)
     atomic_write_json(
         root / "git_state.json",
@@ -341,7 +353,10 @@ def _write_controlled_run(
         {
             "git_commit": git_commit,
             "config_hash": config_hash,
+            "project_config_hash": project_snapshot["project_config_hash"],
+            "security_policy_hash": project_snapshot["security_policy_hash"],
             "action_schema_hash": codec.schema_hash,
+            "timeout_s": timeout_s,
             "model_bindings": {
                 "cql": {
                     "candidate_id": candidate_id,
@@ -352,11 +367,61 @@ def _write_controlled_run(
         },
     )
     atomic_write_json(
+        root / "project_config_snapshot.json",
+        project_snapshot,
+    )
+    atomic_write_json(
         root / "resolved_config.json",
         {
             "execution_scope": CANDIDATE_EVALUATION_SCOPE,
             "domain_label": CANDIDATE_EVALUATION_DOMAIN,
             "plan_hash": plan["plan_hash"],
+            "timeout_s": timeout_s,
+            "project_config_hash": project_snapshot["project_config_hash"],
+            "security_policy_hash": project_snapshot["security_policy_hash"],
+            "linux_netem_profiles": ["promotion_holdout"],
+            "real_protocols": {
+                "enabled": True,
+                "execution_scope": "linux_netem",
+                "methods": ["FCST", "OfflineQ"],
+                "transports": ["tls", "quic"],
+                "file_sizes_mib": [4],
+                "data_types": ["binary"],
+            },
+        },
+    )
+    selected_task_keys = sorted(str(task["task_key"]) for task in plan["tasks"])
+    selected_analysis_ids = sorted(str(row["analysis_id"]) for row in plan["analysis_only"])
+    atomic_write_json(
+        root / "selection.json",
+        {
+            "plan_hash": plan["plan_hash"],
+            "selected_task_count": len(selected_task_keys),
+            "selected_analysis_only_count": len(selected_analysis_ids),
+            "start_index": 0,
+            "only_profile": ["promotion_holdout"],
+            "only_transport": [transport],
+            "only_method": ["FCST", "OfflineQ"],
+            "only_size": [4],
+            "only_content": ["binary"],
+            "only_repetition": list(range(condition_count)),
+            AUTHORIZATION_COLUMN: getattr(
+                authorizations[transport], "authorization_hash"
+            ),
+            "timeout_s": timeout_s,
+        },
+    )
+    atomic_write_json(
+        root / "selection_scope.json",
+        {
+            "schema_version": 1,
+            "plan_hash": plan["plan_hash"],
+            "timeout_s": timeout_s,
+            "updated_utc": "2026-08-21T00:00:00+00:00",
+            "selected_task_count": len(selected_task_keys),
+            "selected_analysis_only_count": len(selected_analysis_ids),
+            "selected_task_keys": selected_task_keys,
+            "selected_analysis_ids": selected_analysis_ids,
         },
     )
     environment = _environment()
@@ -423,6 +488,7 @@ def _write_controlled_run(
 
     transfers: list[dict[str, object]] = []
     blocks: list[dict[str, object]] = []
+    attempt_rows: list[dict[str, object]] = []
     command_rows: list[dict[str, object]] = []
     snapshot_rows: list[dict[str, object]] = []
     for task_raw in plan["tasks"]:  # type: ignore[index]
@@ -503,7 +569,7 @@ def _write_controlled_run(
             "reward_action_id": 0,
             "executed_action_id": 0,
         }
-        journal.commit(
+        committed = journal.commit(
             task,
             attempt_number=attempt_number,
             attempt_dir=attempt_root,
@@ -512,6 +578,13 @@ def _write_controlled_run(
         )
         transfers.append(transfer)
         blocks.append(block)
+        attempt_rows.append(
+            {
+                **transfer,
+                "attempt_number": attempt_number,
+                "attempt_record_hash": committed["record_hash"],
+            }
+        )
         base_seed = 10_000 + int(task["global_index"])
         direction_seeds = _directional_seeds(base_seed)
         commands = [
@@ -569,6 +642,8 @@ def _write_controlled_run(
 
     atomic_write_csv(root / "per_transfer.csv", transfers)
     atomic_write_csv(root / "per_block.csv", blocks)
+    atomic_write_csv(root / "attempts.csv", attempt_rows)
+    atomic_write_json(root / "skipped.json", [])
     atomic_write_text(
         root / "netem_commands.jsonl",
         "".join(canonical_json_bytes(row).decode("utf-8") + "\n" for row in command_rows),
@@ -580,9 +655,15 @@ def _write_controlled_run(
     core = (
         "per_transfer.csv",
         "per_block.csv",
+        "attempts.csv",
+        "failures.json",
+        "skipped.json",
         "full_matrix_plan.json",
         "git_state.json",
         "model_freeze_manifest.json",
+        "project_config_snapshot.json",
+        "selection.json",
+        "selection_scope.json",
         "resolved_config.json",
         "environment.json",
         "namespace_topology.json",
@@ -596,6 +677,13 @@ def _write_controlled_run(
         plan_hash=plan["plan_hash"],
         platform_class=environment["platform_class"],
         environment_binding_hash=environment["environment_binding_hash"],
+        project_config_hash=project_snapshot["project_config_hash"],
+        security_policy_hash=project_snapshot["security_policy_hash"],
+        timeout_s=timeout_s,
+        planning_only=False,
+        selected_deployable_transfers=len(selected_task_keys),
+        completed_transfer_count=len(selected_task_keys),
+        skipped_task_count=0,
     )
     journal.publish_attempt_history()
 
@@ -604,12 +692,17 @@ def _prepared_candidate(tmp_path: Path) -> tuple[CandidateRegistry, str, Path, d
     builder = StateBuilder()
     registry = CandidateRegistry(tmp_path / "registry")
     candidate_id, candidate_dir = registry.allocate_directory()
+    records = [trajectory(index, state_builder=builder) for index in range(6)]
     metadata = train_conservative_offline_q(
-        [trajectory(index, state_builder=builder) for index in range(6)],
+        records,
         candidate_dir,
         threading.Event(),
         epochs=1,
         state_builder=builder,
+        trajectory_manifest=registered_formal_manifest_for_records(
+            records,
+            tmp_path / "formal-training-source",
+        ),
     )
     registry.register_candidate(
         candidate_id,
@@ -666,13 +759,251 @@ def test_train_freeze_real_bundle_gate_and_promote_pipeline(tmp_path: Path) -> N
         ),
         candidate_id=candidate_id,
     )
-    assert len(bundle.candidate_rows) == len(bundle.baseline_rows) == 40
+    assert len(bundle.candidate_rows) == len(bundle.baseline_rows) == 24
     reference = registry.import_evaluation_bundle(candidate_id, bundle)
     decision = registry.record_gate(candidate_id, reference)
     assert decision.passed
     promoted = registry.promote(candidate_id, manual_approval=True)
     assert promoted.status is CandidateStatus.ACTIVE
     assert registry.model_directory(candidate_id, require_active=True) == candidate_dir.resolve()
+
+
+def test_single_root_retains_public_twenty_pair_minimum(tmp_path: Path) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    sufficient = tmp_path / "single-tls-20"
+    _write_controlled_run(
+        sufficient,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+        condition_count=20,
+    )
+    bundle = build_evaluation_bundle(
+        registry,
+        sufficient,
+        candidate_id=candidate_id,
+        authorizations=(authorizations["tls"],),
+    )
+    assert len(bundle.candidate_rows) == len(bundle.baseline_rows) == 20
+
+    insufficient = tmp_path / "single-tls-12"
+    _write_controlled_run(
+        insufficient,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+    )
+    with pytest.raises(ValueError, match="at least 20 paired rows"):
+        build_evaluation_bundle(
+            registry,
+            insufficient,
+            candidate_id=candidate_id,
+            authorizations=(authorizations["tls"],),
+        )
+
+
+def test_joint_builder_requires_two_distinct_tls_quic_roots(tmp_path: Path) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    root = tmp_path / "controlled-run-tls"
+    _write_controlled_run(
+        root,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+    )
+    with pytest.raises(ValueError, match="exactly two child roots"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            ((root, authorizations["tls"]),),
+            candidate_id=candidate_id,
+        )
+    with pytest.raises(ValueError, match="must be distinct"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            ((root, authorizations["tls"]), (root, authorizations["quic"])),
+            candidate_id=candidate_id,
+        )
+    with pytest.raises(ValueError, match="one TLS and one QUIC"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            (
+                (root, authorizations["tls"]),
+                (tmp_path / "other-root", authorizations["tls"]),
+            ),
+            candidate_id=candidate_id,
+        )
+
+
+def test_joint_builder_requires_twelve_pairs_in_each_child(tmp_path: Path) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    tls_run = tmp_path / "controlled-run-tls-11"
+    _write_controlled_run(
+        tls_run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+        condition_count=11,
+    )
+    quic_run = tmp_path / "controlled-run-quic-12"
+    _write_controlled_run(
+        quic_run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="quic",
+    )
+    with pytest.raises(ValueError, match="exactly 24 selected tasks"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            (
+                (tls_run, authorizations["tls"]),
+                (quic_run, authorizations["quic"]),
+            ),
+            candidate_id=candidate_id,
+        )
+
+
+def test_evaluation_rejects_scope_tampering_and_unpublished_partial_attempt(
+    tmp_path: Path,
+) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    scope_run = tmp_path / "scope-tamper"
+    _write_controlled_run(
+        scope_run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+        condition_count=20,
+    )
+    scope_path = scope_run / "selection_scope.json"
+    scope = json.loads(scope_path.read_text(encoding="utf-8"))
+    scope["selected_task_keys"].pop()
+    scope["selected_task_count"] -= 1
+    atomic_write_json(scope_path, scope)
+    _refresh_manifest_entry(scope_run, "selection_scope.json")
+    with pytest.raises(ValueError, match="does not exactly cover"):
+        build_evaluation_bundle(
+            registry,
+            scope_run,
+            candidate_id=candidate_id,
+            authorizations=(authorizations["tls"],),
+        )
+
+    partial_run = tmp_path / "partial-attempt"
+    _write_controlled_run(
+        partial_run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="quic",
+        condition_count=20,
+    )
+    task_parent = next((partial_run / "attempts").iterdir())
+    (task_parent / "attempt-0001").mkdir()
+    with pytest.raises(ValueError, match="retry or partial directories"):
+        build_evaluation_bundle(
+            registry,
+            partial_run,
+            candidate_id=candidate_id,
+            authorizations=(authorizations["quic"],),
+        )
+
+
+def test_evaluation_rejects_published_failed_retry_history(tmp_path: Path) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    run = tmp_path / "failed-retry-history"
+    _write_controlled_run(
+        run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+        condition_count=20,
+    )
+    manifest_path = run / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    task_key = next(iter(manifest["attempts"]))
+    original = dict(manifest["attempts"][task_key][0])
+    source = run / original["attempt_manifest_path"]
+    retry_dir = source.parent.parent / "attempt-0001"
+    shutil.copytree(source.parent, retry_dir)
+    retry = dict(original)
+    retry.update(
+        {
+            "attempt_number": 1,
+            "status": "failed",
+            "completed": False,
+            "attempt_path": f"attempts/{task_key}/attempt-0001/attempt.json",
+            "attempt_manifest_path": (
+                f"attempts/{task_key}/attempt-0001/attempt_manifest.json"
+            ),
+        }
+    )
+    manifest["attempts"][task_key].append(retry)
+    atomic_write_json(manifest_path, manifest)
+    with pytest.raises(ValueError, match="exactly one published attempt"):
+        build_evaluation_bundle(
+            registry,
+            run,
+            candidate_id=candidate_id,
+            authorizations=(authorizations["tls"],),
+        )
+
+
+def test_joint_builder_rejects_common_binding_drift_and_duplicate_pairs(
+    tmp_path: Path,
+) -> None:
+    registry, candidate_id, _candidate_dir, authorizations = _prepared_candidate(tmp_path)
+    tls_run = tmp_path / "controlled-run-tls"
+    _write_controlled_run(
+        tls_run,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="tls",
+    )
+    quic_timeout_drift = tmp_path / "controlled-run-quic-timeout-drift"
+    _write_controlled_run(
+        quic_timeout_drift,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="quic",
+        timeout_s=600.0,
+    )
+    with pytest.raises(ValueError, match="project/security/timeout bindings"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            (
+                (tls_run, authorizations["tls"]),
+                (quic_timeout_drift, authorizations["quic"]),
+            ),
+            candidate_id=candidate_id,
+        )
+
+    quic_duplicate_pairs = tmp_path / "controlled-run-quic-duplicate-pairs"
+    _write_controlled_run(
+        quic_duplicate_pairs,
+        registry=registry,
+        candidate_id=candidate_id,
+        authorizations=authorizations,
+        transport="quic",
+        condition_identity_transport="tls",
+    )
+    with pytest.raises(ValueError, match="duplicate sample/condition pairs"):
+        build_evaluation_bundle_from_runs(
+            registry,
+            (
+                (tls_run, authorizations["tls"]),
+                (quic_duplicate_pairs, authorizations["quic"]),
+            ),
+            candidate_id=candidate_id,
+        )
 
 
 def test_evaluation_bundle_rejects_missing_required_network_evidence(tmp_path: Path) -> None:

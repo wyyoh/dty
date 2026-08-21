@@ -3327,6 +3327,13 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         resolved = config.to_dict()
         resolved["linux_netem_profiles"] = selected_profiles
         resolved["scenario_domains"] = raw_config.get("scenario_domains", {})
+        if "formal_transition_export" in raw_config:
+            formal_transition_export = raw_config["formal_transition_export"]
+            if not isinstance(formal_transition_export, dict):
+                raise ValueError("formal_transition_export must be a mapping")
+            # Preserve the raw, config-hashed contract in the registered
+            # resolved snapshot consumed by the formal trajectory exporter.
+            resolved["formal_transition_export"] = formal_transition_export
         resolved["execution_scope"] = "linux_three_namespace_netem"
         resolved["apply_requested"] = args.apply
         resolved["plan_hash"] = plan["plan_hash"]

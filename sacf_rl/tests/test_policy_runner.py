@@ -124,6 +124,27 @@ def test_runner_requires_receiver_outcome_before_next_decision() -> None:
         raise AssertionError("an open-loop second decision must be rejected")
 
 
+def test_stored_next_mask_matches_immediately_following_cooldown_decision() -> None:
+    runner = build_runner("OfflinePPO", last_legal)
+    first_config = runner.decide(0, b"first")
+    first = runner.observe(
+        snapshot(
+            1,
+            compression=first_config.compression_id,
+            fragment=first_config.fragment_size,
+            crypto=first_config.crypto_profile.value,
+        ),
+        duration_s=0.1,
+        terminated=False,
+    )
+
+    runner.decide(1, b"second")
+    pending = runner._pending  # type: ignore[assignment]
+    assert pending is not None
+    assert first.next_action_mask == tuple(bool(value) for value in pending.action_mask)
+    assert first.next_observation == tuple(float(value) for value in pending.observation)
+
+
 def test_illegal_candidate_is_preserved_but_baseline_executes() -> None:
     invalid = lambda _observation, _mask: -7
     runner = build_runner("OfflinePPO", invalid)

@@ -69,25 +69,34 @@ evaluation result.
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply \
+  --timeout-s 300 \
   --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
   --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 
 python scripts/export_effective_transitions.py \
   --run-root artifacts/cql-training/run-001 \
   --output artifacts/cql-training/transitions.jsonl \
-  --methods BC OfflinePPO Shadow
+  --methods BC OfflinePPO Shadow \
+  --require-complete-matrix
 
 python -m sacf_rl offline-learn \
   --trajectories artifacts/cql-training/transitions.jsonl \
+  --trajectory-manifest artifacts/cql-training/transitions.jsonl.manifest.json \
+  --require-formal-export \
   --state-schema artifacts/models/frozen/bc-ppo-v3/ppo/state_schema.json \
   --registry-root artifacts/models/frozen/candidate-registry \
+  --minimum-records 1224 \
   --epochs 100 --seed 20260729 --timeout-s 1800
 ```
 
-The exporter accepts only successful in-domain attempts with matching source
-and destination hashes, complete real transport evidence, no safety/security
+Formal export accepts only a complete registered BC/OfflinePPO/Shadow matrix
+with no skipped task. Each accepted in-domain attempt has matching source and
+destination hashes, complete real transport evidence, no safety or security
 failure, an immutable attempt-manifest hash, the canonical duration reward, and
-one shared action/state/statistics/reward binding. It writes a separate dataset
-manifest identifying every contributing attempt. Held-out TLS and QUIC
-evaluation, gate review and explicit promotion then follow the lifecycle above;
-training rows are never reused as promotion rows.
+the shared action/state/statistics/reward binding. The dynamic-exposure subset
+covers every intended and observed netem segment. Export writes a canonical
+dataset manifest identifying every contributing attempt. Offline training
+revalidates and freezes that manifest. Candidate evaluation authorization
+requires the frozen formal lineage. Held-out TLS and QUIC evaluation, gate
+review, and explicit promotion follow the lifecycle above. Training rows stay
+outside promotion evidence.

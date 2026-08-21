@@ -345,6 +345,8 @@ class PolicyRunner:
         self._switches.append(int(switched))
         self._blocks_since_switch = 0 if switched else self._blocks_since_switch + 1
         self._current_action_id = current
+        # ``next_action_mask`` belongs to s' and must use the same executed
+        # action/cooldown state as the following decision boundary.
         next_mask = np.zeros(len(self.codec), dtype=np.bool_)
         if not terminated:
             fallback = self._initial_fallback_id()

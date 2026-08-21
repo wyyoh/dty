@@ -17,7 +17,11 @@ from typing import Iterator, Mapping
 import uuid
 
 from sacf_rl.common.hashing import sha256_bytes
-from sacf_rl.common.provenance import atomic_write_json, verify_model_freeze_manifest
+from sacf_rl.common.provenance import (
+    atomic_write_json,
+    canonical_json_hash,
+    verify_model_freeze_manifest,
+)
 from sacf_rl.online.evidence import (
     EvidenceReference,
     EvaluationBundle,
@@ -29,6 +33,11 @@ from sacf_rl.online.evidence import (
     validated_split_groups,
 )
 from sacf_rl.online.gate import EvaluationGate, GateDecision
+from sacf_rl.online.trajectory_lineage import (
+    FORMAL_TRAJECTORY_MANIFEST_FILENAME,
+    validate_formal_export_manifest,
+    validate_formal_export_source,
+)
 
 
 REGISTRY_FORMAT_VERSION = 3
@@ -98,6 +107,7 @@ class CandidateEvaluationAuthorization:
     artifact_manifest_hash: str
     split_manifest_hash: str
     reward_schema_hash: str
+    trajectory_manifest_hash: str
     policy_version: str
     execution_scope: str
     domain_label: str
@@ -113,6 +123,7 @@ class CandidateEvaluationAuthorization:
             "artifact_manifest_hash": self.artifact_manifest_hash,
             "split_manifest_hash": self.split_manifest_hash,
             "reward_schema_hash": self.reward_schema_hash,
+            "trajectory_manifest_hash": self.trajectory_manifest_hash,
             "policy_version": self.policy_version,
             "execution_scope": self.execution_scope,
             "domain_label": self.domain_label,
@@ -127,6 +138,7 @@ class CandidateEvaluationAuthorization:
             "artifact_manifest_hash",
             "split_manifest_hash",
             "reward_schema_hash",
+            "trajectory_manifest_hash",
             "authorization_hash",
         ):
             if not is_sha256(getattr(self, name)):
@@ -153,6 +165,7 @@ class CandidateEvaluationAuthorization:
             "artifact_manifest_hash",
             "split_manifest_hash",
             "reward_schema_hash",
+            "trajectory_manifest_hash",
             "policy_version",
             "execution_scope",
             "domain_label",
@@ -176,6 +189,8 @@ class _ArtifactBindings:
     state_stats_hash: str
     reward_schema_hash: str
     split_groups: ValidatedSplitGroups
+    trajectory_manifest_hash: str | None
+    trajectory_manifest: Mapping[str, object] | None
 
 
 def _utc_now() -> str:
@@ -549,12 +564,62 @@ class CandidateRegistry:
                 raise ValueError(f"candidate split {name} binding mismatch")
         split_groups = validated_split_groups(split)
 
+        trajectory_manifest_hash: str | None = None
+        trajectory_manifest: Mapping[str, object] | None = None
+        formal_lineage = metadata.get("formal_trajectory_export")
+        if formal_lineage is True:
+            if metadata.get("trajectory_manifest_path") != FORMAL_TRAJECTORY_MANIFEST_FILENAME:
+                raise ValueError("candidate formal trajectory manifest path is not canonical")
+            if FORMAL_TRAJECTORY_MANIFEST_FILENAME not in snapshot:
+                raise ValueError("candidate formal trajectory manifest is missing")
+            trajectory_manifest = strict_json_object(
+                snapshot[FORMAL_TRAJECTORY_MANIFEST_FILENAME],
+                artifact="candidate formal trajectory manifest",
+            )
+            try:
+                trajectory_manifest = validate_formal_export_manifest(trajectory_manifest)
+            except ValueError as exc:
+                raise ValueError("candidate formal trajectory lineage is invalid") from exc
+            trajectory_manifest_hash = str(trajectory_manifest["manifest_hash"])
+            trajectory_bindings = trajectory_manifest.get("bindings")
+            training_config = metadata.get("training_config")
+            provenance = metadata.get("provenance")
+            if (
+                metadata.get("trajectory_manifest_hash") != trajectory_manifest_hash
+                or metadata.get("dataset_sha256") != trajectory_manifest.get("dataset_sha256")
+                or metadata.get("records") != trajectory_manifest.get("record_count")
+                or trajectory_bindings != derived
+                or split.get("formal_trajectory_export") is not True
+                or split.get("trajectory_manifest_hash") != trajectory_manifest_hash
+                or model.get("formal_trajectory_export") is not True
+                or model.get("trajectory_manifest_hash") != trajectory_manifest_hash
+                or not isinstance(training_config, dict)
+                or training_config.get("formal_trajectory_export") is not True
+                or training_config.get("trajectory_manifest_hash") != trajectory_manifest_hash
+                or training_config.get("dataset_sha256") != trajectory_manifest.get("dataset_sha256")
+                or not isinstance(provenance, dict)
+                or provenance.get("config_hash") != canonical_json_hash(training_config)
+            ):
+                raise ValueError("candidate training artifacts differ from formal trajectory lineage")
+        elif formal_lineage is False or formal_lineage is None:
+            if (
+                FORMAL_TRAJECTORY_MANIFEST_FILENAME in snapshot
+                or metadata.get("trajectory_manifest_path") is not None
+                or metadata.get("trajectory_manifest_hash") is not None
+            ):
+                raise ValueError("candidate compatibility training has unexpected formal lineage")
+        else:
+            raise ValueError("candidate formal trajectory export flag is malformed")
+
+        expected_freeze_bindings = {**derived, "split_manifest_hash": split_manifest_hash}
+        if trajectory_manifest_hash is not None:
+            expected_freeze_bindings["trajectory_manifest_hash"] = trajectory_manifest_hash
         freeze = verify_model_freeze_manifest(directory)
         if (
             freeze.algorithm != "discrete_cql"
             or freeze.primary_artifact != "offline_q_model.pt"
             or freeze.primary_artifact_sha256 != candidate_model_hash
-            or freeze.bindings != {**derived, "split_manifest_hash": split_manifest_hash}
+            or freeze.bindings != expected_freeze_bindings
             or metadata.get("provenance") != freeze.provenance
             or metadata.get("model_freeze_manifest_path") != "model_freeze_manifest.json"
         ):
@@ -598,6 +663,8 @@ class CandidateRegistry:
             state_stats_hash=state_stats_hash,
             reward_schema_hash=reward_schema_hash,
             split_groups=split_groups,
+            trajectory_manifest_hash=trajectory_manifest_hash,
+            trajectory_manifest=trajectory_manifest,
         )
 
     def allocate_directory(self) -> tuple[str, Path]:
@@ -754,12 +821,25 @@ class CandidateRegistry:
             } or payload.get("active_id") == candidate_id:
                 raise PermissionError("only an inactive candidate or rejected model may be evaluated")
             _, bindings = self._validate_record_artifacts_unlocked(raw)
+            if bindings.trajectory_manifest_hash is None:
+                raise PermissionError(
+                    "candidate evaluation requires formal complete-matrix trajectory lineage"
+                )
+            if bindings.trajectory_manifest is None:
+                raise PermissionError("candidate formal trajectory lineage is unavailable")
+            try:
+                validate_formal_export_source(bindings.trajectory_manifest)
+            except ValueError as exc:
+                raise PermissionError(
+                    "candidate formal trajectory source evidence is unavailable or changed"
+                ) from exc
             unsigned: dict[str, object] = {
                 "candidate_id": candidate_id,
                 "candidate_model_hash": bindings.candidate_model_hash,
                 "artifact_manifest_hash": bindings.artifact_manifest_hash,
                 "split_manifest_hash": bindings.split_manifest_hash,
                 "reward_schema_hash": bindings.reward_schema_hash,
+                "trajectory_manifest_hash": bindings.trajectory_manifest_hash,
                 "policy_version": f"cql:{bindings.candidate_model_hash}",
                 "execution_scope": execution_scope,
                 "domain_label": domain_label,
@@ -841,11 +921,22 @@ class CandidateRegistry:
             } or payload.get("active_id") == authorization.candidate_id:
                 raise PermissionError("evaluation authorization cannot resolve an approved or active model")
             path, bindings = self._validate_record_artifacts_unlocked(raw)
+            if bindings.trajectory_manifest_hash is None:
+                raise PermissionError("candidate formal trajectory lineage is no longer valid")
+            if bindings.trajectory_manifest is None:
+                raise PermissionError("candidate formal trajectory lineage is unavailable")
+            try:
+                validate_formal_export_source(bindings.trajectory_manifest)
+            except ValueError as exc:
+                raise PermissionError(
+                    "candidate formal trajectory source evidence is unavailable or changed"
+                ) from exc
             current = {
                 "candidate_model_hash": bindings.candidate_model_hash,
                 "artifact_manifest_hash": bindings.artifact_manifest_hash,
                 "split_manifest_hash": bindings.split_manifest_hash,
                 "reward_schema_hash": bindings.reward_schema_hash,
+                "trajectory_manifest_hash": bindings.trajectory_manifest_hash,
             }
             if any(getattr(authorization, name) != value for name, value in current.items()):
                 raise ValueError("candidate artifacts differ from the evaluation authorization")

@@ -397,11 +397,7 @@ def _experiment(args: argparse.Namespace) -> int:
 def _offline_learn(args: argparse.Namespace) -> int:
     """Train and register one conservative offline-RL candidate asynchronously."""
 
-    require_optional("torch", feature="offline RL candidate training", extra="rl")
     from sacf_rl.online.buffer import TrajectoryBuffer
-    from sacf_rl.online.learner import AsyncOfflineRLLearner, train_conservative_offline_q
-    from sacf_rl.online.registry import CandidateRegistry
-    from sacf_rl.control_plane.state import StateBuilder
 
     records = TrajectoryBuffer.load_jsonl(args.trajectories)
     if len(records) < 2:
@@ -414,6 +410,24 @@ def _offline_learn(args: argparse.Namespace) -> int:
         raise ValueError(
             f"trajectory file has {len(records)} records; minimum_records={minimum_records}"
         )
+    require_optional("torch", feature="offline RL candidate training", extra="rl")
+    from sacf_rl.control_plane.state import StateBuilder
+    from sacf_rl.online.learner import AsyncOfflineRLLearner, train_conservative_offline_q
+    from sacf_rl.online.registry import CandidateRegistry
+    from sacf_rl.online.trajectory_lineage import load_formal_export_manifest
+
+    trajectory_manifest = None
+    if args.trajectory_manifest is not None:
+        trajectory_manifest = load_formal_export_manifest(
+            args.trajectory_manifest,
+            dataset_path=args.trajectories,
+            records=records,
+            require_source=True,
+        )
+    if args.require_formal_export and trajectory_manifest is None:
+        raise ValueError(
+            "--require-formal-export requires a validated --trajectory-manifest"
+        )
     registry = CandidateRegistry(args.registry_root)
     state_builder = None if args.state_schema is None else StateBuilder.load(args.state_schema)
     trainer = partial(
@@ -425,6 +439,7 @@ def _offline_learn(args: argparse.Namespace) -> int:
         seed=args.seed,
         validation_fraction=args.validation_fraction,
         state_builder=state_builder,
+        trajectory_manifest=trajectory_manifest,
     )
     learner = AsyncOfflineRLLearner(
         buffer,
@@ -455,6 +470,8 @@ def _offline_learn(args: argparse.Namespace) -> int:
         "reward_schema_hash": record.reward_schema_hash,
         "state_stats_hash": record.state_stats_hash,
         "split_manifest_hash": record.metadata.get("split_manifest_hash"),
+        "formal_trajectory_export": record.metadata.get("formal_trajectory_export"),
+        "trajectory_manifest_hash": record.metadata.get("trajectory_manifest_hash"),
         "manual_gate_required": True,
     }, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
@@ -683,6 +700,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="train and register a reward-driven conservative offline-RL candidate",
     )
     offline.add_argument("--trajectories", type=Path, required=True)
+    offline.add_argument(
+        "--trajectory-manifest",
+        type=Path,
+        help="canonical manifest emitted by the formal complete-matrix exporter",
+    )
+    offline.add_argument(
+        "--require-formal-export",
+        action="store_true",
+        help="refuse training unless trajectory bytes have complete formal lineage",
+    )
     offline.add_argument("--registry-root", type=Path, required=True)
     offline.add_argument("--minimum-records", type=int, default=None)
     offline.add_argument("--epochs", type=int, default=40)

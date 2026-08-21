@@ -9,7 +9,7 @@ from pathlib import Path
 import queue
 import random
 import threading
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -28,6 +28,12 @@ from sacf_rl.common.provenance import (
     freeze_model_directory,
 )
 from sacf_rl.rl.behavior_cloning import MaskedBehaviorCloningNetwork
+from sacf_rl.online.trajectory_lineage import (
+    FORMAL_TRAJECTORY_MANIFEST_FILENAME,
+    trajectory_dataset_hash,
+    validate_formal_export_manifest,
+    validate_formal_export_source,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,11 +93,7 @@ def _split_by_group(
 
 
 def _dataset_hash(records: Sequence[RLTransition]) -> str:
-    digest = hashlib.sha256()
-    for record in records:
-        digest.update(json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8"))
-        digest.update(b"\n")
-    return digest.hexdigest()
+    return trajectory_dataset_hash(records)
 
 
 def _validated_tensors(
@@ -145,6 +147,7 @@ def train_conservative_offline_q(
     validation_fraction: float = 0.2,
     state_builder: StateBuilder | None = None,
     provenance: TrainingProvenance | None = None,
+    trajectory_manifest: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Train masked discrete CQL from rewards of actions that actually ran.
 
@@ -182,6 +185,19 @@ def train_conservative_offline_q(
     if training_hashes != hashes or validation_hashes != hashes:
         raise RuntimeError("offline split changed schema compatibility")
     dataset_hash = _dataset_hash(records)
+    formal_lineage = (
+        None
+        if trajectory_manifest is None
+        else validate_formal_export_manifest(trajectory_manifest, records=records)
+    )
+    if formal_lineage is not None:
+        # The trainer is a public API as well as a CLI implementation detail.
+        # Requiring the registered source tree here prevents callers from
+        # minting a self-consistent synthetic manifest around arbitrary rows.
+        validate_formal_export_source(formal_lineage)
+    trajectory_manifest_hash = (
+        None if formal_lineage is None else str(formal_lineage["manifest_hash"])
+    )
     training_config: dict[str, object] = {
         "algorithm": "discrete_cql",
         "epochs": epochs,
@@ -191,6 +207,8 @@ def train_conservative_offline_q(
         "seed": seed,
         "validation_fraction": validation_fraction,
         "dataset_sha256": dataset_hash,
+        "formal_trajectory_export": formal_lineage is not None,
+        "trajectory_manifest_hash": trajectory_manifest_hash,
         **hashes,
     }
     resolved_provenance = provenance or capture_training_provenance(training_config, seed=seed)
@@ -259,6 +277,8 @@ def train_conservative_offline_q(
         "dataset_sha256": dataset_hash,
         "seed": seed,
         "validation_fraction": validation_fraction,
+        "formal_trajectory_export": formal_lineage is not None,
+        "trajectory_manifest_hash": trajectory_manifest_hash,
         "group_fields": ["network_profile", "seed", "episode_id"],
         "training_records": len(training_records),
         "validation_records": len(validation_records),
@@ -271,6 +291,11 @@ def train_conservative_offline_q(
     ).hexdigest()
     manifest_payload["split_manifest_hash"] = split_manifest_hash
     atomic_write_json(output_dir / "split_manifest.json", manifest_payload)
+    if formal_lineage is not None:
+        atomic_write_json(
+            output_dir / FORMAL_TRAJECTORY_MANIFEST_FILENAME,
+            formal_lineage,
+        )
     resolved_builder.save(output_dir / "state_schema.json")
     model_path = output_dir / "offline_q_model.pt"
     torch.save(
@@ -280,6 +305,8 @@ def train_conservative_offline_q(
             "observation_size": observations.shape[1],
             "action_count": masks.shape[1],
             "split_manifest_hash": split_manifest_hash,
+            "formal_trajectory_export": formal_lineage is not None,
+            "trajectory_manifest_hash": trajectory_manifest_hash,
             **hashes,
         },
         model_path,
@@ -348,6 +375,11 @@ def train_conservative_offline_q(
         "uses_next_state": True,
         "unexecuted_proposals_used_for_reward_loss": False,
         "dataset_sha256": dataset_hash,
+        "formal_trajectory_export": formal_lineage is not None,
+        "trajectory_manifest_path": (
+            FORMAL_TRAJECTORY_MANIFEST_FILENAME if formal_lineage is not None else None
+        ),
+        "trajectory_manifest_hash": trajectory_manifest_hash,
         "provenance": resolved_provenance.to_dict(),
         "training_config": training_config,
         "model_freeze_manifest_path": "model_freeze_manifest.json",
@@ -358,18 +390,21 @@ def train_conservative_offline_q(
         **hashes,
     }
     atomic_write_json(output_dir / "training_metadata.json", metadata)
+    freeze_bindings = {
+        "action_schema_hash": hashes["action_schema_hash"],
+        "state_schema_hash": hashes["state_schema_hash"],
+        "state_stats_hash": hashes["state_stats_hash"],
+        "reward_schema_hash": hashes["reward_schema_hash"],
+        "split_manifest_hash": split_manifest_hash,
+    }
+    if trajectory_manifest_hash is not None:
+        freeze_bindings["trajectory_manifest_hash"] = trajectory_manifest_hash
     freeze_model_directory(
         output_dir,
         algorithm="discrete_cql",
         primary_artifact=model_path.name,
         provenance=resolved_provenance,
-        bindings={
-            "action_schema_hash": hashes["action_schema_hash"],
-            "state_schema_hash": hashes["state_schema_hash"],
-            "state_stats_hash": hashes["state_stats_hash"],
-            "reward_schema_hash": hashes["reward_schema_hash"],
-            "split_manifest_hash": split_manifest_hash,
-        },
+        bindings=freeze_bindings,
     )
     return metadata
 

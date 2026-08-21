@@ -68,7 +68,28 @@ The CLI deliberately separates evaluation from activation. Run `offline-gate` fi
 
 The evaluator and registry storage are trusted local components. Canonical hashes prove that the imported rows, candidate artifacts, split and pinned FCST implementation have not changed after validation; hashes alone do not prove that a hostile evaluator measured the reported transfers. Keep the registry under restricted operating-system permissions. If evidence crosses an untrusted machine or operator boundary, add an external signature or append-only attestation service before treating promotion as a production authorization decision.
 
-Use `online.evaluation_builder.build_evaluation_bundle` to verify one completed Linux matrix root. For the normal TLS+QUIC promotion workflow, use `build_evaluation_bundle_from_runs` with one separately authorized root per transport. The multi-run constructor invokes the complete single-run verifier for every child, requires identical candidate, code, config, split, evaluator and pinned-baseline bindings, rejects overlapping condition pairs, and emits one joint bundle. The verifier checks incremental run and attempt manifests, immutable client/server results, per-transfer/per-block agreement, the clean Git-bound plan, `linux_three_namespace_netem` scope, `held_out` domain, real TLS 1.3 or QUIC-TLS security evidence, secure-random key eligibility, source/destination hashes, complete receiver receipts, reward-to-executed-action binding, exact FCST pairing, candidate model/policy/reward identities, and separation from every training or validation `(network_profile, seed)` group. A failed, timed-out, deterministic-key, unmanifested, unpaired, or altered row makes construction fail; rows are never silently removed.
+Use `online.evaluation_builder.build_evaluation_bundle` to verify one completed
+Linux matrix root; that public single-root API retains the canonical 20-pair
+minimum. The normal promotion path uses `build_evaluation_bundle_from_runs`
+with exactly two distinct roots: one separately authorized TLS root and one
+separately authorized QUIC root. Each child must contain the exact 24 selected
+tasks (12 candidate/FCST pairs) from its registered scope. The joint builder
+applies the 20-pair minimum only after the two fully verified children are
+combined. It requires identical candidate, code, config, split, evaluator,
+pinned-baseline, project-config, security-policy and timeout bindings, and it
+rejects overlapping condition pairs.
+
+The verifier checks the registered selection scope, incremental run and
+attempt manifests, immutable client/server results, per-transfer/per-block
+agreement, the clean Git-bound plan, `linux_three_namespace_netem` scope,
+`held_out` domain, real TLS 1.3 or QUIC-TLS evidence, secure-random key
+eligibility, source/destination hashes, complete receiver receipts,
+reward-to-executed-action binding, exact FCST pairing, candidate
+model/policy/reward identities, and separation from every training or
+validation `(network_profile, seed)` group. Every selected task must have one
+published `attempt-0000` success and no failed, timed-out, retry, partial or
+unpublished attempt. A failed evaluation root is preserved and replaced with
+a new root; it is not repaired with `--retry-failed` for promotion evidence.
 
 An inactive CQL candidate is readable only through an explicit evaluation capability:
 

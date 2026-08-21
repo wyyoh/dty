@@ -28,6 +28,20 @@ _BINDING_FIELDS = (
     "reward_schema_hash",
     "split_manifest_hash",
 )
+_OPTIONAL_BINDING_FIELDS = ("trajectory_manifest_hash",)
+
+
+def _canonical_binding_names(bindings: Mapping[str, object]) -> tuple[str, ...]:
+    names = set(bindings)
+    required = set(_BINDING_FIELDS)
+    allowed = required | set(_OPTIONAL_BINDING_FIELDS)
+    if not required.issubset(names) or not names.issubset(allowed):
+        raise ValueError("model freeze bindings do not match the canonical schema")
+    return tuple(
+        name
+        for name in (*_BINDING_FIELDS, *_OPTIONAL_BINDING_FIELDS)
+        if name in names
+    )
 
 
 def canonical_json_bytes(value: object) -> bytes:
@@ -224,9 +238,8 @@ def freeze_model_directory(
     primary = root / Path(primary_artifact)
     if Path(primary_artifact).is_absolute() or not primary.is_file() or not primary.resolve().is_relative_to(root):
         raise ValueError("primary artifact must be a file inside the model directory")
-    if set(bindings) != set(_BINDING_FIELDS):
-        raise ValueError("model freeze bindings do not match the canonical schema")
-    normalized_bindings = {name: str(bindings[name]).lower() for name in _BINDING_FIELDS}
+    binding_names = _canonical_binding_names(bindings)
+    normalized_bindings = {name: str(bindings[name]).lower() for name in binding_names}
     if any(not is_sha256(value) for value in normalized_bindings.values()):
         raise ValueError("model freeze bindings must be lowercase SHA-256 digests")
     entries = _snapshot_files(root)
@@ -290,7 +303,11 @@ def verify_model_freeze_manifest(directory: str | Path) -> ModelFreezeManifest:
     if not isinstance(provenance_raw, dict) or not isinstance(bindings_raw, dict) or not isinstance(artifacts_raw, list):
         raise ValueError("model freeze manifest collections are malformed")
     provenance = TrainingProvenance(**provenance_raw)  # type: ignore[arg-type]
-    if set(bindings_raw) != set(_BINDING_FIELDS) or any(not is_sha256(value) for value in bindings_raw.values()):
+    try:
+        _canonical_binding_names(bindings_raw)
+    except ValueError as exc:
+        raise ValueError("model freeze manifest bindings are invalid") from exc
+    if any(not is_sha256(value) for value in bindings_raw.values()):
         raise ValueError("model freeze manifest bindings are invalid")
     entries = _snapshot_files(root)
     if artifacts_raw != [dict(entry) for entry in entries] or raw.get("artifact_set_hash") != canonical_json_hash(entries):
