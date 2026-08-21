@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from sacf_rl.common.hashing import sha256_bytes
+from sacf_rl.common.provenance import verify_model_freeze_manifest
 from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.state import StateBuilder
@@ -60,6 +61,48 @@ class OfflineQPolicy:
     """Maintain K snapshots and select the highest-valued legal action."""
 
     name = "OfflineCQLCandidate"
+
+    @classmethod
+    def from_candidate_evaluation(
+        cls,
+        registry: object,
+        authorization: object,
+        *,
+        execution_scope: str,
+        domain_label: str,
+        transport: str,
+        codec: ActionCodec,
+        state_builder: StateBuilder | None = None,
+    ) -> "OfflineQPolicy":
+        """Load an inactive model only through the registry's evaluation capability."""
+
+        from sacf_rl.online.registry import (
+            CandidateEvaluationAuthorization,
+            CandidateRegistry,
+        )
+
+        if not isinstance(registry, CandidateRegistry) or not isinstance(
+            authorization, (CandidateEvaluationAuthorization, str)
+        ):
+            raise TypeError("candidate evaluation requires registry-owned authorization")
+        resolved_authorization = (
+            registry.load_candidate_evaluation_authorization(authorization)
+            if isinstance(authorization, str)
+            else authorization
+        )
+        directory = registry.candidate_evaluation_model_directory(
+            resolved_authorization,
+            execution_scope=execution_scope,
+            domain_label=domain_label,
+            transport=transport,
+        )
+        return cls(
+            directory,
+            codec,
+            state_builder,
+            expected_reward_schema_hash=resolved_authorization.reward_schema_hash,
+            expected_candidate_model_hash=resolved_authorization.candidate_model_hash,
+        )
 
     def __init__(
         self,
@@ -160,6 +203,7 @@ class OfflineQPolicy:
         ood_binding = metadata.get("ood_binding")
         expected_ood_binding = {
             "detector_hash": metadata.get("ood_detector_hash"),
+            "action_schema_hash": codec.schema_hash,
             "split_manifest_hash": split_manifest_hash,
             "candidate_model_hash": self.candidate_model_hash,
             "state_schema_hash": resolved_builder.schema_hash,
@@ -170,6 +214,7 @@ class OfflineQPolicy:
             raise ValueError("offline candidate OOD metadata binding mismatch")
         ood_detector = OODDetector.load(
             ood_detector_path,
+            action_schema_hash=codec.schema_hash,
             state_schema_hash=resolved_builder.schema_hash,
             state_stats_hash=resolved_builder.stats_hash,
             split_manifest_hash=str(split_manifest_hash),
@@ -179,6 +224,21 @@ class OfflineQPolicy:
         )
         if metadata.get("ood_detector_hash") != ood_detector.detector_hash:
             raise ValueError("offline candidate OOD detector hash mismatch")
+        freeze = verify_model_freeze_manifest(directory)
+        if (
+            freeze.algorithm != "discrete_cql"
+            or freeze.primary_artifact != path.name
+            or freeze.primary_artifact_sha256 != candidate_model_hash
+            or freeze.bindings != {
+                "action_schema_hash": codec.schema_hash,
+                "state_schema_hash": resolved_builder.schema_hash,
+                "state_stats_hash": resolved_builder.stats_hash,
+                "reward_schema_hash": self.reward_schema_hash,
+                "split_manifest_hash": str(split_manifest_hash),
+            }
+            or metadata.get("provenance") != freeze.provenance
+        ):
+            raise ValueError("offline candidate freeze manifest binding mismatch")
         self.training_metadata = metadata
         self.split_manifest_path = split_manifest_path
         self.split_manifest_hash = computed_split_hash

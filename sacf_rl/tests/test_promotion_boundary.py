@@ -8,10 +8,13 @@ from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import numpy as np
 import torch
 
 from sacf_rl.common.hashing import sha256_file
+from sacf_rl.common.provenance import TrainingProvenance, freeze_model_directory
 from sacf_rl.control_plane.actions import ActionCodec
+from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH
 from sacf_rl.online.evidence import (
@@ -22,7 +25,12 @@ from sacf_rl.online.evidence import (
 )
 from sacf_rl.online.gate import EvaluationMetrics
 from sacf_rl.online.lifecycle import ShadowLifecycle
-from sacf_rl.online.registry import CandidateRegistry, CandidateStatus
+from sacf_rl.online.registry import (
+    CANDIDATE_EVALUATION_DOMAIN,
+    CANDIDATE_EVALUATION_SCOPE,
+    CandidateRegistry,
+    CandidateStatus,
+)
 
 
 def _group(profile: str, seed: int, episode: str, records: int = 1) -> dict[str, object]:
@@ -79,6 +87,26 @@ def _write_candidate(
         **hashes,
     }, model_path)
     model_hash = sha256_file(model_path)
+    detector = OODDetector(
+        np.zeros(builder.observation_size),
+        np.ones(builder.observation_size),
+        threshold=1.0,
+        action_schema_hash=action_hash,
+        state_schema_hash=builder.schema_hash,
+        state_stats_hash=builder.stats_hash,
+        split_manifest_hash=split_hash,
+        candidate_model_hash=model_hash,
+        reward_schema_hash=DURATION_REWARD_SCHEMA_HASH,
+    )
+    detector.save(directory / "ood_detector.json")
+    provenance = TrainingProvenance(
+        git_commit="a" * 40,
+        git_commit_sha256=hashlib.sha256(b"test-git").hexdigest(),
+        git_dirty=False,
+        git_status_hash=hashlib.sha256(b"test-status").hexdigest(),
+        config_hash=hashlib.sha256(f"test-config:{name}".encode()).hexdigest(),
+        seed=7,
+    )
     metadata: dict[str, object] = {
         "trainer": "masked_discrete_conservative_q_learning",
         "algorithm": "discrete_cql",
@@ -92,11 +120,31 @@ def _write_candidate(
         "state_builder_path": "state_schema.json",
         "candidate_model_hash": model_hash,
         "policy_version": f"cql:{model_hash}",
+        "ood_detector_path": "ood_detector.json",
+        "ood_detector_hash": detector.detector_hash,
+        "ood_binding": {
+            "detector_hash": detector.detector_hash,
+            "action_schema_hash": action_hash,
+            "state_schema_hash": builder.schema_hash,
+            "state_stats_hash": builder.stats_hash,
+            "split_manifest_hash": split_hash,
+            "candidate_model_hash": model_hash,
+            "reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
+        },
+        "provenance": provenance.to_dict(),
+        "model_freeze_manifest_path": "model_freeze_manifest.json",
         **hashes,
     }
     (directory / "training_metadata.json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True),
         encoding="utf-8",
+    )
+    freeze_model_directory(
+        directory,
+        algorithm="discrete_cql",
+        primary_artifact="offline_q_model.pt",
+        provenance=provenance,
+        bindings={**hashes, "split_manifest_hash": split_hash},
     )
     registry.register_candidate(
         candidate_id,
@@ -171,6 +219,62 @@ def _approve(registry: CandidateRegistry, candidate_id: str) -> str:
     decision = registry.record_gate(candidate_id, reference)
     assert decision.passed
     return reference.evidence_hash
+
+
+def test_candidate_evaluation_authorization_is_explicit_scoped_and_not_deployment(
+    tmp_path: Path,
+) -> None:
+    registry = CandidateRegistry(tmp_path / "registry")
+    candidate_id, directory = _write_candidate(registry, "evaluation-authorization")
+    with pytest.raises(PermissionError, match="explicit_authorization"):
+        registry.authorize_candidate_evaluation(
+            candidate_id,
+            execution_scope=CANDIDATE_EVALUATION_SCOPE,
+            domain_label=CANDIDATE_EVALUATION_DOMAIN,
+            transport="tls",
+        )
+    with pytest.raises(ValueError, match="held_out"):
+        registry.authorize_candidate_evaluation(
+            candidate_id,
+            execution_scope=CANDIDATE_EVALUATION_SCOPE,
+            domain_label="in_domain",
+            transport="tls",
+            explicit_authorization=True,
+        )
+    authorization = registry.authorize_candidate_evaluation(
+        candidate_id,
+        execution_scope=CANDIDATE_EVALUATION_SCOPE,
+        domain_label=CANDIDATE_EVALUATION_DOMAIN,
+        transport="tls",
+        explicit_authorization=True,
+    )
+    with pytest.raises(ValueError, match="active"):
+        registry.model_directory(candidate_id, require_active=True)
+    assert registry.candidate_evaluation_model_directory(
+        authorization.authorization_hash,
+        execution_scope=CANDIDATE_EVALUATION_SCOPE,
+        domain_label=CANDIDATE_EVALUATION_DOMAIN,
+        transport="tls",
+    ) == directory.resolve()
+    assert registry.load_candidate_evaluation_authorization(
+        authorization.authorization_hash
+    ) == authorization
+    with pytest.raises(PermissionError, match="does not match"):
+        registry.candidate_evaluation_model_directory(
+            authorization,
+            execution_scope=CANDIDATE_EVALUATION_SCOPE,
+            domain_label=CANDIDATE_EVALUATION_DOMAIN,
+            transport="quic",
+        )
+    _approve(registry, candidate_id)
+    registry.promote(candidate_id, manual_approval=True)
+    with pytest.raises(PermissionError, match="approved or active"):
+        registry.candidate_evaluation_model_directory(
+            authorization,
+            execution_scope=CANDIDATE_EVALUATION_SCOPE,
+            domain_label=CANDIDATE_EVALUATION_DOMAIN,
+            transport="tls",
+        )
 
 
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])

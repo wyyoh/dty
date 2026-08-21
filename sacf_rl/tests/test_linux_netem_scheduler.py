@@ -11,8 +11,10 @@ from sacf_rl.experiments.linux_netem_runner import (
     NETEM_SCHEDULE_HASH_DOMAIN,
     _ProfileScheduler,
     _paired_condition_seed,
+    _profile_exposure_evidence,
     _scenario_evidence,
     _schedule_overlap,
+    _security_evidence_complete,
 )
 from sacf_rl.rl.network import NetworkConditions, NetworkProfile, NetworkSegment
 
@@ -20,6 +22,47 @@ from sacf_rl.rl.network import NetworkConditions, NetworkProfile, NetworkSegment
 def _profile() -> NetworkProfile:
     conditions = NetworkConditions(5.0, 40.0, 0.01, 2.0, 0.0, 0.0)
     return NetworkProfile("scheduler-test", (NetworkSegment(0.0, 60.0, conditions),))
+
+
+def _dynamic_profile() -> NetworkProfile:
+    conditions = NetworkConditions(5.0, 40.0, 0.01, 2.0, 0.0, 0.0)
+    return NetworkProfile(
+        "dynamic-scheduler-test",
+        (
+            NetworkSegment(0.0, 10.0, conditions),
+            NetworkSegment(10.0, 20.0, conditions),
+            NetworkSegment(20.0, 30.0, conditions),
+        ),
+    )
+
+
+def _security(transport: str, role: str) -> dict[str, object]:
+    is_quic = transport == "quic"
+    evidence: dict[str, object] = {
+        "profile": "QUIC_TLS13" if is_quic else "TLS13",
+        "capabilities": {
+            "confidentiality": True,
+            "data_integrity": True,
+            "data_authentication": True,
+            "peer_authentication": role == "client",
+            "forward_secrecy": True,
+            "tag_bits": 128,
+        },
+        "negotiated_protocol": "QUICv1/TLS1.3" if is_quic else "TLSv1.3",
+        "cipher_suite": "AES_256_GCM",
+        "peer_identity_verified": role == "client",
+        "forward_secrecy_verified": True,
+        "evidence_source": (
+            f"aioquic-{role}-verified-handshake"
+            if is_quic
+            else f"python-ssl-{role}-verified-handshake"
+        ),
+        "endpoint_role": role,
+        "test_only": False,
+    }
+    if is_quic:
+        evidence["negotiated_quic_version"] = 1
+    return evidence
 
 
 def _scenario(profile: NetworkProfile | None = None, **overrides: object) -> dict[str, object]:
@@ -41,6 +84,7 @@ class FakeTopology:
     def __init__(self, *, fail: bool = False) -> None:
         self.fail = fail
         self.calls = 0
+        self.last_seed: int | None = None
 
     def apply_conditions(
         self,
@@ -49,8 +93,19 @@ class FakeTopology:
         random_seed: int | None = None,
     ) -> None:
         self.calls += 1
+        self.last_seed = random_seed
         if self.fail:
             raise RuntimeError("synthetic tc failure")
+
+    def condition_attestation(self) -> dict[str, object]:
+        assert self.last_seed is not None
+        return {
+            "condition": {"base_seed": self.last_seed},
+            "qdisc_seed_attestation": {
+                "server_to_client": {"matched": True, "raw": "seeded"},
+                "client_to_server": {"matched": True, "raw": "seeded"},
+            },
+        }
 
 
 def _wait_for(path: Path, timeout_s: float = 2.0) -> None:
@@ -71,6 +126,7 @@ def test_profile_scheduler_uses_a_transfer_start_barrier(tmp_path: Path) -> None
         _profile(),
         ready_file=ready,
         start_file=start,
+        random_seed=17,
         ready_timeout_s=1,
     )
     scheduler.start()
@@ -80,6 +136,7 @@ def test_profile_scheduler_uses_a_transfer_start_barrier(tmp_path: Path) -> None
     assert payload["profile_start_monotonic_ns"] > 0
     assert topology.calls == 1
     assert scheduler.events[0]["applied_elapsed_s"] == 0.0
+    assert scheduler.events[0]["condition_attestation"]["condition"]["base_seed"] == 18
 
 
 def test_profile_scheduler_conditions_handshake_then_starts_transfer_clock(tmp_path: Path) -> None:
@@ -176,6 +233,62 @@ def test_schedule_overlap_preserves_cross_segment_exposure() -> None:
     assert [item["fraction"] for item in overlaps] == [0.5, 0.5]
 
 
+def test_dynamic_claim_requires_block_exposure_to_every_planned_segment() -> None:
+    profile = _dynamic_profile()
+    schedule = [{"segment": index} for index in range(3)]
+    blocks = [
+        {
+            "netem_segment": "mixed",
+            "netem_segment_overlap": json.dumps([
+                {"segment": 0, "overlap_ns": 5},
+                {"segment": 1, "overlap_ns": 5},
+            ]),
+        },
+    ]
+    incomplete = _profile_exposure_evidence(profile, schedule, blocks)
+    assert incomplete["netem_segment_indices_expected"] == "[0,1,2]"
+    assert incomplete["netem_segment_indices_observed"] == "[0,1]"
+    assert incomplete["netem_segments_observed"] == 2
+    assert incomplete["profile_exposure_complete"] is False
+    assert incomplete["dynamic_claim_eligible"] is False
+
+    blocks.append({
+        "netem_segment": 2,
+        "netem_segment_overlap": json.dumps([
+            {"segment": 2, "overlap_ns": 10},
+        ]),
+    })
+    complete = _profile_exposure_evidence(profile, schedule, blocks)
+    assert complete["netem_segment_indices_observed"] == "[0,1,2]"
+    assert complete["netem_segments_observed"] == 3
+    assert complete["profile_exposure_complete"] is True
+    assert complete["dynamic_claim_eligible"] is True
+
+
+@pytest.mark.parametrize("transport", ["tls", "quic"])
+def test_security_evidence_completeness_is_transport_and_role_bound(
+    transport: str,
+) -> None:
+    client = _security(transport, "client")
+    server = _security(transport, "server")
+    assert _security_evidence_complete(client, server, transport=transport)
+
+    wrong_source = dict(client)
+    wrong_source["evidence_source"] = "test-controlled-channel-fixture"
+    assert not _security_evidence_complete(wrong_source, server, transport=transport)
+
+    no_integrity = dict(client)
+    no_integrity["capabilities"] = {
+        **client["capabilities"],  # type: ignore[dict-item]
+        "data_integrity": False,
+    }
+    assert not _security_evidence_complete(no_integrity, server, transport=transport)
+
+    no_peer_auth = dict(client)
+    no_peer_auth["peer_identity_verified"] = False
+    assert not _security_evidence_complete(no_peer_auth, server, transport=transport)
+
+
 def test_profile_scheduler_propagates_tc_failures(tmp_path: Path) -> None:
     ready = tmp_path / "ready.json"
     start = tmp_path / "start.json"
@@ -185,6 +298,7 @@ def test_profile_scheduler_propagates_tc_failures(tmp_path: Path) -> None:
         _profile(),
         ready_file=ready,
         start_file=start,
+        random_seed=17,
         ready_timeout_s=1,
     )
     scheduler.start()

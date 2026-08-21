@@ -11,18 +11,44 @@ import math
 import os
 from pathlib import Path
 import random
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import yaml
 
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.common.optional_dependencies import require_optional
+from sacf_rl.control_plane.actions import ActionCodec
+from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.data_plane.key_provider import experiment_key_provider
 from sacf_rl.experiments.certificates import generate_localhost_certificate
 from sacf_rl.experiments.experiment_config import CONTENT_PARAMETERS, load_experiment_config
+from sacf_rl.experiments.matrix_artifacts import (
+    AttemptJournal,
+    RunLock,
+    atomic_write_csv,
+    atomic_write_json,
+    atomic_write_text,
+    enforce_free_space,
+    environment_metadata,
+    git_state,
+    hash_path,
+)
+from sacf_rl.experiments.matrix_plan import (
+    ConditionSpec,
+    build_matrix_plan,
+    canonical_json_bytes,
+    domain_hash,
+    select_plan_tasks,
+)
+from sacf_rl.experiments.matrix_statistics import write_matrix_statistics
 from sacf_rl.experiments.netem import LinuxNetemTopology
 from sacf_rl.rl.network import NetworkProfile, load_network_profiles
 
@@ -69,6 +95,8 @@ def _generate_content(path: Path, size_bytes: int, kind: str, seed: int) -> str:
                 data = (pattern * (split // len(pattern) + 1))[:split] + rng.randbytes(length - split)
             stream.write(data)
             remaining -= length
+        stream.flush()
+        os.fsync(stream.fileno())
     return sha256_file(path)
 
 
@@ -275,7 +303,7 @@ class _ProfileScheduler:
         start_file: Path | None = None,
         transfer_ready_file: Path | None = None,
         transfer_start_file: Path | None = None,
-        random_seed: int | None = None,
+        random_seed: int,
         ready_timeout_s: float = 300.0,
     ) -> None:
         self.topology = topology
@@ -303,15 +331,9 @@ class _ProfileScheduler:
                     if time.monotonic() >= deadline:
                         raise TimeoutError("remote client did not reach the transfer-start barrier")
             first = self.profile.segments[0]
-            first_seed = (
-                None
-                if self.random_seed is None
-                else _segment_netem_seed(self.random_seed, 0)
-            )
-            if first_seed is None:
-                self.topology.apply_conditions(first.conditions)
-            else:
-                self.topology.apply_conditions(first.conditions, random_seed=first_seed)
+            first_seed = _segment_netem_seed(self.random_seed, 0)
+            self.topology.apply_conditions(first.conditions, random_seed=first_seed)
+            first_attestation = self.topology.condition_attestation()
             conditioned_monotonic_ns = time.perf_counter_ns()
             conditioned_wall_time_ns = time.time_ns()
             if self.start_file is not None:
@@ -329,10 +351,8 @@ class _ProfileScheduler:
                         return
                     if time.monotonic() >= deadline:
                         raise TimeoutError("remote client did not reach the file-transfer barrier")
-                if first_seed is None:
-                    self.topology.apply_conditions(first.conditions)
-                else:
-                    self.topology.apply_conditions(first.conditions, random_seed=first_seed)
+                self.topology.apply_conditions(first.conditions, random_seed=first_seed)
+                first_attestation = self.topology.condition_attestation()
             started_ns = time.perf_counter_ns()
             started_wall_ns = time.time_ns()
             self.events.append({
@@ -350,6 +370,7 @@ class _ProfileScheduler:
                     "duplicate_rate": first.conditions.duplicate_rate,
                 },
                 "netem_seed": first_seed,
+                "condition_attestation": first_attestation,
             })
             if self.transfer_start_file is not None:
                 _write_json_atomic(
@@ -373,15 +394,9 @@ class _ProfileScheduler:
                 elapsed = (time.perf_counter_ns() - started_ns) / 1_000_000_000
                 if self.stop_event.wait(max(segment.start_s - elapsed, 0.0)):
                     return
-                segment_seed = (
-                    None
-                    if self.random_seed is None
-                    else _segment_netem_seed(self.random_seed, index)
-                )
-                if segment_seed is None:
-                    self.topology.apply_conditions(segment.conditions)
-                else:
-                    self.topology.apply_conditions(segment.conditions, random_seed=segment_seed)
+                segment_seed = _segment_netem_seed(self.random_seed, index)
+                self.topology.apply_conditions(segment.conditions, random_seed=segment_seed)
+                segment_attestation = self.topology.condition_attestation()
                 applied_monotonic_ns = time.perf_counter_ns()
                 applied_wall_time_ns = time.time_ns()
                 self.events.append({
@@ -399,6 +414,7 @@ class _ProfileScheduler:
                         "duplicate_rate": segment.conditions.duplicate_rate,
                     },
                     "netem_seed": segment_seed,
+                    "condition_attestation": segment_attestation,
                 })
         except BaseException as exc:
             self.error = exc
@@ -440,9 +456,12 @@ def _append_model_args(
     *,
     method: str,
 ) -> None:
-    if args.ppo_model_dir is not None:
+    # Baselines must not load unrelated learned artifacts. Besides avoiding
+    # needless startup work, this prevents an incompatible BC/PPO directory
+    # from invalidating a baseline transfer that never uses that model.
+    if method == "OfflinePPO" and args.ppo_model_dir is not None:
         command.extend(["--ppo-model-dir", str(args.ppo_model_dir.resolve())])
-    if args.bc_model_path is not None:
+    if method == "BC" and args.bc_model_path is not None:
         command.extend(["--bc-model-path", str(args.bc_model_path.resolve())])
     registry_candidate = _registry_candidate_for_method(args, method)
     if registry_candidate is not None:
@@ -451,7 +470,20 @@ def _append_model_args(
             "--candidate-registry-root", str(registry_root),
             "--candidate-id", candidate_id,
         ])
-    if args.ood_detector_path is not None:
+        authorization_hash = getattr(args, "candidate_evaluation_authorization_hash", None)
+        if authorization_hash is not None:
+            command.append("--candidate-evaluation")
+            command.extend([
+                "--candidate-evaluation-authorization-hash",
+                str(authorization_hash).lower(),
+            ])
+    if (
+        method in {"Shadow", "Guarded"}
+        and registry_candidate is None
+        and args.ppo_model_dir is not None
+    ):
+        command.extend(["--ppo-model-dir", str(args.ppo_model_dir.resolve())])
+    if method == "Guarded" and args.ood_detector_path is not None:
         command.extend(["--ood-detector-path", str(args.ood_detector_path.resolve())])
     if (
         method == "Guarded"
@@ -545,6 +577,7 @@ def _flatten_blocks(
     rows: list[dict[str, object]] = []
     timing = payload.get("timing", {})
     transfer_start_ns = timing.get("client_transfer_start_monotonic_ns") if isinstance(timing, dict) else None
+    transfer_start_wall_ns = timing.get("client_transfer_start_wall_time_ns") if isinstance(timing, dict) else None
     if not isinstance(transfer_start_ns, int):
         raise RuntimeError("remote client omitted the transfer monotonic origin")
     for record, decision, transition, snapshot in zip(records, decisions, transitions, snapshots, strict=True):
@@ -559,6 +592,16 @@ def _flatten_blocks(
             raise RuntimeError("remote block duration differs from its monotonic boundaries")
         block_start_elapsed = (block_start_ns - transfer_start_ns) / 1_000_000_000
         elapsed = (block_end_ns - transfer_start_ns) / 1_000_000_000
+        block_start_wall_ns = (
+            int(transfer_start_wall_ns) + block_start_ns - transfer_start_ns
+            if isinstance(transfer_start_wall_ns, int)
+            else None
+        )
+        block_end_wall_ns = (
+            int(transfer_start_wall_ns) + block_end_ns - transfer_start_ns
+            if isinstance(transfer_start_wall_ns, int)
+            else None
+        )
         active_segment, weighted_conditions, overlaps = _schedule_overlap(
             schedule,
             block_start_ns,
@@ -573,8 +616,19 @@ def _flatten_blocks(
             "baseline_action_id": decision["baseline_action_id"],
             "executed_action_id": decision["executed_action_id"],
             "inference_ms": decision["inference_ms"],
+            "policy_inference_ms": decision["inference_ms"],
             "fallback_used": decision["fallback_used"],
             "fallback_reasons": json.dumps(decision["fallback_reasons"], separators=(",", ":")),
+            "action_mask_hash": decision.get("action_mask_hash"),
+            "action_mask": json.dumps(
+                transition.get("action_mask", []), separators=(",", ":")
+            ),
+            "next_action_mask": json.dumps(
+                transition.get("next_action_mask", []), separators=(",", ":")
+            ),
+            "legal_action_count": decision.get("legal_action_count"),
+            "baseline_reference_bps": decision.get("baseline_reference_bps"),
+            "ood_score": decision.get("ood_score"),
             "compression_id": config["compression_id"],
             "fragment_size": config["fragment_size"],
             "crypto_profile": config["crypto_profile"],
@@ -583,11 +637,22 @@ def _flatten_blocks(
             "elapsed_s": elapsed,
             "block_start_monotonic_ns": block_start_ns,
             "block_end_monotonic_ns": block_end_ns,
+            "block_start_wall_time_ns": block_start_wall_ns,
+            "block_end_wall_time_ns": block_end_wall_ns,
             "netem_segment": active_segment,
             "netem_conditions": json.dumps(weighted_conditions, sort_keys=True, separators=(",", ":")),
             "netem_segment_overlap": json.dumps(overlaps, sort_keys=True, separators=(",", ":")),
+            "bandwidth_setting_mbps": weighted_conditions.get("bandwidth_mbps"),
+            "delay_setting_ms": weighted_conditions.get("delay_ms"),
+            "loss_setting": weighted_conditions.get("loss_rate"),
+            "jitter_setting_ms": weighted_conditions.get("jitter_ms"),
+            "reorder_setting": weighted_conditions.get("reorder_rate"),
+            "duplicate_setting": weighted_conditions.get("duplicate_rate"),
             "wire_bytes": record["bytes_framed"],
             "plain_bytes": receipt["plain_bytes"],
+            "compressed_bytes": record.get("compressed_bytes"),
+            "compression_ms": record.get("compression_ms"),
+            "crypto_ms": record.get("crypto_ms"),
             "receipt_accepted": receipt["accepted"],
             "receipt_version": receipt["version"],
             "receipt_file_id": receipt["file_id"],
@@ -600,20 +665,1242 @@ def _flatten_blocks(
             "receiver_processing_s": int(receipt["processing_ns"]) / 1_000_000_000,
             "reward": transition["reward"],
             "reward_action_id": transition["reward_action_id"],
+            "reward_components": json.dumps(
+                {"receiver_confirmed_duration": transition["reward"]},
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            "observation_hash": hashlib.sha256(
+                canonical_json_bytes(transition.get("observation", []))
+            ).hexdigest(),
+            "next_observation_hash": hashlib.sha256(
+                canonical_json_bytes(transition.get("next_observation", []))
+            ).hexdigest(),
+            "action_schema_hash": transition.get("action_schema_hash"),
+            "state_schema_hash": transition.get("state_schema_hash"),
+            "state_stats_hash": transition.get("state_stats_hash"),
+            "reward_schema_hash": transition.get("reward_schema_hash"),
             "goodput_bps": snapshot.get("goodput_bps"),
             "srtt_ms": snapshot.get("srtt_ms"),
+            "rttvar_ms": snapshot.get("rttvar_ms"),
+            "min_rtt_ms": snapshot.get("min_rtt_ms"),
             "loss_rate": snapshot.get("loss_rate"),
             "retransmissions": snapshot.get("retransmissions"),
             "timeout_count": snapshot.get("timeout_count"),
             "pto_count": snapshot.get("pto_count"),
             "cwnd_bytes": snapshot.get("cwnd_bytes"),
+            "bytes_in_flight": snapshot.get("bytes_in_flight"),
+            "delivery_rate_bps": snapshot.get("delivery_rate_bps"),
+            "security_violations": transition.get("security_violations"),
+            "illegal_actions": transition.get("invalid_actions"),
+            "authentication_failures": transition.get("authentication_failures"),
+            "hash_failures": transition.get("hash_failures"),
             "transport_metrics": json.dumps(record["transport_metrics"], sort_keys=True, separators=(",", ":")),
             "granularity": "receiver_confirmed_superblock_closed_loop",
         })
     return rows
 
 
-def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, object]:
+def _security_evidence_complete(
+    client: object,
+    server: object,
+    *,
+    transport: str,
+) -> bool:
+    """Validate the exact endpoint evidence emitted by the real protocol path.
+
+    The server endpoint does not request a client certificate, so peer identity
+    authentication is required on the client evidence that verifies the server.
+    Both endpoints must still prove channel confidentiality, integrity, data
+    authentication and forward secrecy from their completed handshake.
+    """
+
+    if transport == "tls":
+        expected_profile = "TLS13"
+        expected_protocol = "TLSv1.3"
+        source_prefix = "python-ssl"
+    elif transport == "quic":
+        expected_profile = "QUIC_TLS13"
+        expected_protocol = "QUICv1/TLS1.3"
+        source_prefix = "aioquic"
+    else:
+        return False
+    for role, evidence in (("client", client), ("server", server)):
+        if not isinstance(evidence, dict):
+            return False
+        capabilities = evidence.get("capabilities")
+        if (
+            evidence.get("profile") != expected_profile
+            or evidence.get("negotiated_protocol") != expected_protocol
+            or evidence.get("endpoint_role") != role
+            or evidence.get("evidence_source")
+            != f"{source_prefix}-{role}-verified-handshake"
+            or evidence.get("test_only") is not False
+            or evidence.get("forward_secrecy_verified") is not True
+            or not isinstance(capabilities, dict)
+            or capabilities.get("confidentiality") is not True
+            or capabilities.get("data_integrity") is not True
+            or capabilities.get("data_authentication") is not True
+            or capabilities.get("forward_secrecy") is not True
+        ):
+            return False
+        if transport == "quic":
+            quic_version = evidence.get("negotiated_quic_version")
+            if (
+                not isinstance(quic_version, int)
+                or isinstance(quic_version, bool)
+                or quic_version != 1
+            ):
+                return False
+        if role == "client" and (
+            evidence.get("peer_identity_verified") is not True
+            or capabilities.get("peer_authentication") is not True
+        ):
+            return False
+    return True
+
+
+def _observed_netem_segments(
+    block_rows: Sequence[Mapping[str, object]],
+) -> set[int]:
+    """Extract segments with a positive, measured overlap from block evidence."""
+
+    observed: set[int] = set()
+    for row in block_rows:
+        raw_overlaps = row.get("netem_segment_overlap")
+        if isinstance(raw_overlaps, str):
+            try:
+                raw_overlaps = json.loads(raw_overlaps)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("block netem overlap is not valid JSON") from exc
+        if not isinstance(raw_overlaps, list) or not raw_overlaps:
+            raise RuntimeError("block netem overlap evidence is missing")
+        for overlap in raw_overlaps:
+            if not isinstance(overlap, dict):
+                raise RuntimeError("block netem overlap entry is invalid")
+            segment = overlap.get("segment")
+            overlap_ns = overlap.get("overlap_ns")
+            if (
+                not isinstance(segment, int)
+                or isinstance(segment, bool)
+                or segment < 0
+                or not isinstance(overlap_ns, int)
+                or isinstance(overlap_ns, bool)
+                or overlap_ns <= 0
+            ):
+                raise RuntimeError("block netem overlap lacks a positive segment interval")
+            observed.add(segment)
+    return observed
+
+
+def _profile_exposure_evidence(
+    profile: NetworkProfile,
+    schedule: Sequence[Mapping[str, object]],
+    block_rows: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    """Bind claim eligibility to schedule application and actual block exposure."""
+
+    expected = set(range(len(profile.segments)))
+    applied_values = [event.get("segment") for event in schedule]
+    applied_valid = all(
+        isinstance(segment, int) and not isinstance(segment, bool) and segment >= 0
+        for segment in applied_values
+    )
+    applied = {int(segment) for segment in applied_values} if applied_valid else set()
+    observed = _observed_netem_segments(block_rows)
+    exposure_complete = bool(
+        expected
+        and applied_valid
+        and len(applied_values) == len(expected)
+        and applied == expected
+        and observed == expected
+    )
+    return {
+        "netem_segments_expected": len(expected),
+        "netem_segments_applied": len(applied_values),
+        "netem_segments_observed": len(observed),
+        "netem_segment_indices_expected": json.dumps(sorted(expected), separators=(",", ":")),
+        "netem_segment_indices_applied": json.dumps(sorted(applied), separators=(",", ":")),
+        "netem_segment_indices_observed": json.dumps(sorted(observed), separators=(",", ":")),
+        "profile_exposure_complete": exposure_complete,
+        "dynamic_claim_eligible": exposure_complete,
+    }
+
+
+def _arg(args: argparse.Namespace, name: str, default: Any = None) -> Any:
+    return getattr(args, name, default)
+
+
+def _sha256_argument(value: object, *, label: str) -> str | None:
+    if value is None:
+        return None
+    normalized = str(value).lower()
+    if len(normalized) != 64 or any(
+        character not in "0123456789abcdef" for character in normalized
+    ):
+        raise ValueError(f"{label} must be a SHA-256 hex digest")
+    return normalized
+
+
+def _config_extensions(path: Path) -> dict[str, object]:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("experiment configuration must be a mapping")
+    return raw
+
+
+def _scenario_domain_label(
+    raw_config: dict[str, object],
+    *,
+    profile_name: str,
+    file_size_mib: int,
+    fallback: str,
+) -> str:
+    mapping = raw_config.get("scenario_domains")
+    if not isinstance(mapping, dict):
+        return fallback
+    profile_labels = mapping.get("profile_labels", {})
+    size_labels = mapping.get("file_size_labels", {})
+    if not isinstance(profile_labels, dict) or not isinstance(size_labels, dict):
+        raise ValueError("scenario_domains profile/file labels must be mappings")
+    labels = {
+        str(profile_labels.get(profile_name, fallback)),
+        str(size_labels.get(file_size_mib, size_labels.get(str(file_size_mib), fallback))),
+    }
+    allowed = {"in_domain", "held_out", "extrapolation", "mixed", "protocol_validation", "unspecified"}
+    if not labels <= allowed:
+        raise ValueError(f"unsupported scenario domain labels: {sorted(labels - allowed)}")
+    if "extrapolation" in labels:
+        return "extrapolation"
+    if "held_out" in labels:
+        return "held_out"
+    if labels == {"in_domain"}:
+        return "in_domain"
+    return fallback
+
+
+def _binding_hash(label: str, paths: Sequence[Path]) -> str:
+    artifacts: list[dict[str, object]] = []
+    for slot, path in enumerate(paths):
+        resolved = path.resolve()
+        kind = "directory" if resolved.is_dir() else "file" if resolved.is_file() else "missing"
+        content_hash = (
+            hash_path(resolved)
+            if kind != "missing"
+            else domain_hash(
+                "sacf-linux-netem-missing-artifact-v1",
+                {"label": label, "slot": slot, "leaf_name": resolved.name},
+            )
+        )
+        artifacts.append({
+            "slot": slot,
+            "leaf_name": resolved.name,
+            "kind": kind,
+            "hash": content_hash,
+        })
+    return domain_hash(
+        "sacf-linux-netem-model-binding-v1",
+        {
+            "label": label,
+            # Absolute host paths are provenance, not identity.  Omitting them
+            # keeps task keys stable when the frozen bundle moves into WSL2.
+            "artifacts": artifacts,
+        },
+    )
+
+
+def _environment_binding(metadata: Mapping[str, object]) -> str:
+    """Bind dependencies and execution platform without volatile load/memory values."""
+
+    return domain_hash(
+        "sacf-linux-netem-environment-binding-v1",
+        {
+            key: metadata.get(key)
+            for key in (
+                "platform_class",
+                "system",
+                "kernel_release",
+                "kernel_version",
+                "proc_version",
+                "python",
+                "python_executable",
+                "cpu",
+                "logical_cpu_count",
+                "physical_cpu_count",
+                "packages",
+            )
+        },
+    )
+
+
+def _state_identity(path: Path | None, fallback: StateBuilder) -> tuple[str, str]:
+    if path is None or not path.is_file():
+        return fallback.schema_hash, fallback.stats_hash
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    schema_hash = raw.get("schema_hash")
+    stats_hash = raw.get("stats_hash")
+    if not (
+        isinstance(schema_hash, str)
+        and len(schema_hash) == 64
+        and all(character in "0123456789abcdef" for character in schema_hash.lower())
+        and isinstance(stats_hash, str)
+        and len(stats_hash) == 64
+        and all(character in "0123456789abcdef" for character in stats_hash.lower())
+    ):
+        raise ValueError(f"state schema artifact lacks hash bindings: {path}")
+    return schema_hash, stats_hash
+
+
+def _model_and_schema_bindings(
+    args: argparse.Namespace,
+    methods: Sequence[str],
+    *,
+    package_root: Path,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, object]]:
+    identity = StateBuilder()
+    from sacf_rl.online.registry import trusted_fcst_baseline_artifact_hash
+
+    baseline_hash = trusted_fcst_baseline_artifact_hash()
+    ppo_dir = None if _arg(args, "ppo_model_dir") is None else Path(args.ppo_model_dir).resolve()
+    bc_path = None if _arg(args, "bc_model_path") is None else Path(args.bc_model_path).resolve()
+    ood_path = None if _arg(args, "ood_detector_path") is None else Path(args.ood_detector_path).resolve()
+    registry_root = _arg(args, "candidate_registry_root")
+    candidate_id = _arg(args, "candidate_id")
+    authorization_hash = _arg(args, "candidate_evaluation_authorization_hash")
+    candidate_dir: Path | None = None
+    candidate_authorization: dict[str, object] | None = None
+    candidate_error: str | None = None
+    if registry_root is not None and candidate_id is not None:
+        try:
+            from sacf_rl.online.registry import CandidateRegistry
+
+            registry = CandidateRegistry(registry_root)
+            if authorization_hash is None:
+                candidate_dir = registry.model_directory(
+                    str(candidate_id),
+                    require_active=True,
+                )
+            else:
+                authorization = registry.load_candidate_evaluation_authorization(
+                    str(authorization_hash).lower()
+                )
+                if authorization.candidate_id != str(candidate_id):
+                    raise PermissionError(
+                        "candidate evaluation authorization belongs to another candidate"
+                    )
+                candidate_dir = registry.candidate_evaluation_model_directory(
+                    authorization,
+                    execution_scope=authorization.execution_scope,
+                    domain_label=authorization.domain_label,
+                    transport=authorization.transport,
+                )
+                candidate_authorization = authorization.to_dict()
+        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+            candidate_error = f"{type(exc).__name__}: {exc}"
+            if authorization_hash is not None or _arg(args, "apply", False):
+                raise
+    ppo_hash = _binding_hash("ppo", (ppo_dir,)) if ppo_dir is not None else domain_hash(
+        "sacf-linux-netem-model-binding-v1", {"label": "ppo", "status": "missing"}
+    )
+    bc_hash = _binding_hash("bc", (bc_path.parent,)) if bc_path is not None else domain_hash(
+        "sacf-linux-netem-model-binding-v1", {"label": "bc", "status": "missing"}
+    )
+    if candidate_dir is not None:
+        candidate_artifact_hash = _binding_hash("cql-candidate", (candidate_dir,))
+        cql_hash = domain_hash(
+            "sacf-linux-netem-cql-access-binding-v1",
+            {
+                "artifact_binding_hash": candidate_artifact_hash,
+                "access": "candidate_evaluation" if candidate_authorization is not None else "active_deployment",
+                "authorization_hash": (
+                    None
+                    if candidate_authorization is None
+                    else candidate_authorization["authorization_hash"]
+                ),
+            },
+        )
+    else:
+        cql_hash = domain_hash(
+            "sacf-linux-netem-model-binding-v1",
+            {"label": "cql-candidate", "status": "missing", "candidate_id": candidate_id},
+        )
+    ood_hash = _binding_hash("explicit-ood", (ood_path,)) if ood_path is not None else domain_hash(
+        "sacf-linux-netem-model-binding-v1", {"label": "explicit-ood", "status": "implicit_or_missing"}
+    )
+
+    ppo_state = _state_identity(None if ppo_dir is None else ppo_dir / "state_schema.json", identity)
+    bc_state = _state_identity(None if bc_path is None else bc_path.parent / "state_schema.json", identity)
+    cql_state = _state_identity(None if candidate_dir is None else candidate_dir / "state_schema.json", identity)
+    model_hashes: dict[str, str] = {}
+    schema_hashes: dict[str, str] = {}
+    stats_hashes: dict[str, str] = {}
+    for method in methods:
+        if method == "BC":
+            binding, state = bc_hash, bc_state
+        elif method == "OfflinePPO":
+            binding, state = ppo_hash, ppo_state
+        elif method == "OfflineQ":
+            binding, state = cql_hash, cql_state
+        elif method in {"Shadow", "Guarded"}:
+            if candidate_dir is not None:
+                binding, state = cql_hash, cql_state
+            else:
+                binding, state = ppo_hash, ppo_state
+            if method == "Guarded":
+                binding = domain_hash(
+                    "sacf-linux-netem-guarded-binding-v1",
+                    {"policy": binding, "ood": ood_hash},
+                )
+        else:
+            binding, state = baseline_hash, (identity.schema_hash, identity.stats_hash)
+        model_hashes[method] = binding
+        schema_hashes[method], stats_hashes[method] = state
+    details: dict[str, object] = {
+        "baseline_hash": baseline_hash,
+        "ppo": {"path": None if ppo_dir is None else str(ppo_dir), "hash": ppo_hash, "state": ppo_state},
+        "bc": {"path": None if bc_path is None else str(bc_path), "hash": bc_hash, "state": bc_state},
+        "cql": {
+            "registry_root": None if registry_root is None else str(Path(registry_root).resolve()),
+            "candidate_id": candidate_id,
+            "path": None if candidate_dir is None else str(candidate_dir),
+            "hash": cql_hash,
+            "state": cql_state,
+            "load_error": candidate_error,
+            "candidate_evaluation_authorization": candidate_authorization,
+        },
+        "ood_hash": ood_hash,
+        "method_binding_hashes": model_hashes,
+        "method_state_schema_hashes": schema_hashes,
+        "method_state_stats_hashes": stats_hashes,
+    }
+    return model_hashes, schema_hashes, stats_hashes, details
+
+
+def _method_skip_reason(
+    args: argparse.Namespace,
+    method: str,
+    registry_root: Path | None,
+) -> str | None:
+    if method == "OfflinePPO" and _arg(args, "ppo_model_dir") is None:
+        return "missing PPO model"
+    if method == "OfflineQ" and registry_root is None:
+        return "missing active candidate registry"
+    if method in {"Shadow", "Guarded"} and _arg(args, "ppo_model_dir") is None and registry_root is None:
+        return "missing PPO or CQL candidate"
+    if method == "BC" and _arg(args, "bc_model_path") is None:
+        return "missing BC model"
+    if method == "Guarded" and not _guarded_detector_available(args, registry_root):
+        return "missing OOD detector"
+    return None
+
+
+def _storage_estimate(
+    tasks: Sequence[dict[str, object]],
+    *,
+    journal: AttemptJournal | None,
+    superblock_size: int,
+    qlog_reserve_ratio: float,
+    structured_bytes_per_block: int,
+    safety_factor: float,
+    timeout_s: float,
+) -> dict[str, object]:
+    if (
+        qlog_reserve_ratio < 0
+        or structured_bytes_per_block < 0
+        or safety_factor < 1
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise ValueError("storage estimate parameters are outside their valid range")
+    scenarios: dict[str, int] = {}
+    for task in tasks:
+        scenario_id = str(task["scenario_id"])
+        source_path = None if journal is None else journal.source_root / f"{scenario_id}.bin"
+        if source_path is None or not source_path.is_file():
+            scenarios[scenario_id] = int(task["file_size_mib"]) * 1024 * 1024
+    source_bytes = sum(scenarios.values())
+    planned_transfer_payload_bytes = sum(
+        int(task["file_size_mib"]) * 1024 * 1024 for task in tasks
+    )
+    quic_wire_reserve = sum(
+        int(task["file_size_mib"]) * 1024 * 1024
+        for task in tasks
+        if task["transport"] == "quic"
+    )
+    block_rows = sum(
+        math.ceil(int(task["file_size_mib"]) * 1024 * 1024 / superblock_size)
+        for task in tasks
+    )
+    temporary_received = max(
+        (int(task["file_size_mib"]) * 1024 * 1024 for task in tasks),
+        default=0,
+    )
+    subtotal = (
+        source_bytes
+        + int(quic_wire_reserve * qlog_reserve_ratio)
+        + block_rows * structured_bytes_per_block
+        + temporary_received
+    )
+    return {
+        "remaining_tasks": len(tasks),
+        "planned_transfer_payload_bytes": planned_transfer_payload_bytes,
+        "new_source_bytes": source_bytes,
+        "quic_qlog_reserve_bytes": int(quic_wire_reserve * qlog_reserve_ratio),
+        "structured_reserve_bytes": block_rows * structured_bytes_per_block,
+        "temporary_received_bytes": temporary_received,
+        "qlog_reserve_ratio": qlog_reserve_ratio,
+        "structured_bytes_per_block": structured_bytes_per_block,
+        "safety_factor": safety_factor,
+        "required_free_bytes": math.ceil(subtotal * safety_factor),
+        "serial_timeout_upper_bound_seconds": len(tasks) * timeout_s,
+        "serial_timeout_upper_bound_hours": len(tasks) * timeout_s / 3600,
+        "serial_timeout_upper_bound_days": len(tasks) * timeout_s / 86400,
+        "runtime_bound_note": "timeout caps only; topology setup, analysis and explicit retries are additional",
+    }
+
+
+def _namespace_topology_evidence(topology: LinuxNetemTopology) -> dict[str, object]:
+    """Capture the actual namespace addresses, links and routes used by the run."""
+
+    snapshots: dict[str, dict[str, object]] = {}
+    for role, namespace in (
+        ("client", topology.client),
+        ("router", topology.router),
+        ("server", topology.server),
+    ):
+        commands = {
+            "addresses": ("ip", "-details", "addr", "show"),
+            "links": ("ip", "-details", "link", "show"),
+            "routes": ("ip", "route", "show", "table", "all"),
+        }
+        snapshots[role] = {
+            "namespace": namespace,
+            **{
+                label: topology.execute(namespace, command, timeout=30).stdout
+                for label, command in commands.items()
+            },
+        }
+    forwarding = topology.execute(
+        topology.router,
+        ("sysctl", "net.ipv4.ip_forward"),
+        timeout=30,
+    ).stdout
+    return {
+        "captured_utc": datetime.now(timezone.utc).isoformat(),
+        "data_path": [topology.client, topology.router, topology.server],
+        "client_ip": topology.client_ip,
+        "server_ip": topology.server_ip,
+        "uses_loopback_data_path": False,
+        "uses_wsl_eth0_data_path": False,
+        "router_ipv4_forwarding": forwarding,
+        "namespaces": snapshots,
+        "offloads": topology.offload_evidence,
+    }
+
+
+def _ensure_source(
+    journal: AttemptJournal,
+    task: dict[str, object],
+    cache: dict[str, tuple[Path, str]],
+) -> tuple[Path, str]:
+    scenario_id = str(task["scenario_id"])
+    if scenario_id in cache:
+        return cache[scenario_id]
+    source = journal.source_root / f"{scenario_id}.bin"
+    expected_size = int(task["file_size_mib"]) * 1024 * 1024
+    registered = journal.source_record(scenario_id)
+    if source.is_file() and registered is not None:
+        if source.stat().st_size != expected_size:
+            raise RuntimeError(f"cached source size mismatch: {source}")
+        source_hash = sha256_file(source)
+        if (
+            registered.get("path") != source.relative_to(journal.output).as_posix()
+            or registered.get("bytes") != expected_size
+            or registered.get("sha256") != source_hash
+        ):
+            raise RuntimeError(f"cached source differs from its immutable registration: {source}")
+    else:
+        temporary = source.with_name(f".{source.name}.{os.getpid()}.tmp")
+        source_hash = _generate_content(
+            temporary,
+            expected_size,
+            str(task["data_type"]),
+            int(task["comparison_seed"]),
+        )
+        os.replace(temporary, source)
+    journal.register_source(scenario_id, source, source_hash)
+    cache[scenario_id] = (source, source_hash)
+    return source, source_hash
+
+
+def _percentile(values: Sequence[float], percentile: float) -> float | None:
+    return float(np.percentile(np.asarray(values), percentile)) if values else None
+
+
+def _execute_task(
+    args: argparse.Namespace,
+    *,
+    topology: LinuxNetemTopology,
+    profile: NetworkProfile,
+    scenario: dict[str, object],
+    task: dict[str, object],
+    attempt_number: int,
+    attempt_dir: Path,
+    source: Path,
+    source_hash: str,
+    certificates: Any,
+    platform_metadata: Mapping[str, object],
+) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Execute one immutable attempt and return normalized evidence rows."""
+
+    method = str(task["method"])
+    transport = str(task["transport"])
+    profile_name = str(task["network_profile"])
+    scenario_reference = _scenario_reference(scenario)
+    run_id = (
+        f"n{int(task['global_index']):07d}-{transport}-{method.lower()}-"
+        f"{str(task['task_key'])[:8]}-a{attempt_number:04d}"
+    )
+    destination = attempt_dir / "received.bin"
+    platform_class = str(platform_metadata.get("platform_class", "unknown"))
+    result_class = (
+        "wsl2_netns_netem_real_protocol"
+        if platform_class == "WSL2"
+        else "native_linux_netns_netem_real_protocol"
+        if platform_class == "native_linux"
+        else "unsupported_platform_netns_attempt"
+    )
+    metadata: dict[str, object] = {
+        "transfer_id": run_id,
+        "task_key": task["task_key"],
+        "global_index": task["global_index"],
+        "attempt_number": attempt_number,
+        **scenario_reference,
+        "scenario_path": "scenario.json",
+        "method": method,
+        "method_order_index": task["method_order_index"],
+        "method_order": json.dumps(task["method_order"], separators=(",", ":")),
+        "transport": transport,
+        "backend": f"{transport}_linux_netem",
+        "network_profile": profile_name,
+        "domain_label": task["domain_label"],
+        "file_size_mib": task["file_size_mib"],
+        "data_type": task["data_type"],
+        "seed": task["comparison_seed"],
+        "comparison_seed": task["comparison_seed"],
+        "repetition": task["repetition"],
+        "execution_scope": "linux_three_namespace_netem",
+        "platform_class_required": "WSL2_or_native_linux",
+        "platform_class": platform_class,
+        "result_class": result_class,
+        "environment_binding_hash": platform_metadata.get("environment_binding_hash"),
+        "network_execution": "linux_netns_veth_tc_netem",
+        "measurement_class": "controlled_emulation",
+        "git_commit": task["git_commit"],
+        "config_hash": task["config_hash"],
+        "model_binding_hash": task["model_binding_hash"],
+        "action_schema_hash": task["action_schema_hash"],
+        "state_schema_hash": task["state_schema_hash"],
+        "state_stats_hash": task["state_stats_hash"],
+        "source_cache_path": str(source),
+        "candidate_id": (
+            _arg(args, "candidate_id")
+            if _registry_candidate_for_method(args, method) is not None
+            else None
+        ),
+        "candidate_evaluation_authorization_hash": (
+            task.get("candidate_evaluation_authorization_hash")
+            if _registry_candidate_for_method(args, method) is not None
+            else None
+        ),
+    }
+    started = time.perf_counter()
+
+    def failed(error: str) -> tuple[dict[str, object], list[dict[str, object]]]:
+        timed_out = "timed out" in error.lower() or "timeout" in error.lower()
+        return ({
+            **metadata,
+            "status": "timed_out" if timed_out else "failed",
+            "completed": False,
+            "completion_rate": 0.0,
+            "timed_out": timed_out,
+            "error": error,
+            "attempt_wall_elapsed_s": time.perf_counter() - started,
+            "security_claim_eligible": False,
+            "profile_exposure_complete": False,
+            "dynamic_claim_eligible": False,
+            "security_evidence_complete": False,
+            "netem_segments_expected": len(profile.segments),
+            "netem_segments_observed": 0,
+            "netem_segment_indices_expected": json.dumps(
+                list(range(len(profile.segments))), separators=(",", ":")
+            ),
+            "netem_segment_indices_observed": "[]",
+        }, [])
+
+    _write_json_atomic(attempt_dir / "scenario.json", scenario)
+    intended_commands = []
+    for index, segment in enumerate(profile.segments):
+        seed = _segment_netem_seed(int(task["comparison_seed"]), index)
+        intended_commands.append({
+            "segment": index,
+            "netem_seed": seed,
+            "commands": [
+                shlex.join(command)
+                for command in topology.condition_commands(segment.conditions, random_seed=seed)
+            ],
+        })
+    atomic_write_json(attempt_dir / "netem_commands.json", intended_commands)
+    key_material = experiment_key_provider(
+        load_experiment_config(args.config).key_mode,
+        seed=int(task["comparison_seed"]),
+    ).provide(transfer_id=run_id)
+    server_result = attempt_dir / "server.json"
+    client_result = attempt_dir / "client.json"
+    server_ready_file = attempt_dir / ".server-ready"
+    ready_file = attempt_dir / ".client-ready"
+    start_file = attempt_dir / ".profile-conditioned"
+    transfer_ready_file = attempt_dir / ".transfer-ready"
+    transfer_start_file = attempt_dir / ".profile-start"
+    endpoint = [str(Path(sys.executable).resolve()), "-m", "sacf_rl.experiments.remote_endpoint"]
+    server_command = [
+        *endpoint,
+        f"{transport}-server",
+        "--bind", topology.server_ip,
+        "--destination", str(destination),
+        "--certificate", str(certificates.certificate),
+        "--private-key", str(certificates.private_key),
+        "--result-json", str(server_result),
+        "--server-ready-file", str(server_ready_file),
+        "--timeout-s", str(args.timeout_s),
+        "--execution-scope", "linux_three_namespace_netem",
+    ]
+    client_command = [
+        *endpoint,
+        f"{transport}-client",
+        "--host", topology.server_ip,
+        "--source", str(source),
+        "--certificate", str(certificates.certificate),
+        "--result-json", str(client_result),
+        "--trajectory-jsonl", str(attempt_dir / "transitions.jsonl"),
+        "--method", method,
+        "--run-id", run_id,
+        "--seed", str(task["comparison_seed"]),
+        "--superblock-size", str(load_experiment_config(args.config).superblock_size),
+        "--compressibility", str(CONTENT_PARAMETERS[str(task["data_type"])][0]),
+        "--entropy-bits", str(CONTENT_PARAMETERS[str(task["data_type"])][1]),
+        "--timeout-s", str(args.timeout_s),
+        "--execution-scope", "linux_three_namespace_netem",
+        "--network-profile", profile_name,
+        "--ready-file", str(ready_file),
+        "--start-file", str(start_file),
+        "--transfer-ready-file", str(transfer_ready_file),
+        "--transfer-start-file", str(transfer_start_file),
+    ]
+    _append_scenario_args(server_command, scenario)
+    _append_scenario_args(client_command, scenario)
+    if args.project_config is not None:
+        project_config = str(args.project_config.resolve())
+        server_command.extend(["--config", project_config])
+        client_command.extend(["--config", project_config])
+    if transport == "quic":
+        client_command.extend(["--qlog", str(attempt_dir / "client.qlog.json")])
+    _append_model_args(client_command, args, method=method)
+    scheduler = _ProfileScheduler(
+        topology,
+        profile,
+        ready_file=ready_file,
+        start_file=start_file,
+        transfer_ready_file=transfer_ready_file,
+        transfer_start_file=transfer_start_file,
+        random_seed=int(task["comparison_seed"]),
+        ready_timeout_s=args.timeout_s,
+    )
+    server: subprocess.Popen[str] | None = None
+    client: subprocess.Popen[str] | None = None
+    server_log = None
+    client_log = None
+    key_descriptor: int | None = None
+    error: str | None = None
+    try:
+        key_descriptor = _create_key_memfd(key_material.key, run_id)
+        server_launch = [*server_command, "--key-fd", str(key_descriptor)]
+        client_launch = [*client_command, "--key-fd", str(key_descriptor)]
+        server_log = (attempt_dir / "server.log").open("w", encoding="utf-8")
+        client_log = (attempt_dir / "client.stdout.log").open("w", encoding="utf-8")
+        server = subprocess.Popen(
+            topology.namespace_command(topology.server, server_launch),
+            stdout=server_log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+            pass_fds=(key_descriptor,),
+        )
+        _wait_for_server_ready(server_ready_file, server, args.timeout_s)
+        scheduler.start()
+        client = subprocess.Popen(
+            topology.namespace_command(topology.client, client_launch),
+            stdout=client_log,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+            pass_fds=(key_descriptor,),
+        )
+        os.close(key_descriptor)
+        key_descriptor = None
+        deadline = time.monotonic() + args.timeout_s
+        while client.poll() is None:
+            if scheduler.error is not None:
+                error = f"netem scheduler failed: {type(scheduler.error).__name__}: {scheduler.error}"
+                client.terminate()
+                break
+            if time.monotonic() >= deadline:
+                error = "client timed out"
+                client.terminate()
+                break
+            time.sleep(0.05)
+        try:
+            client.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            client.kill()
+            client.wait(timeout=3)
+        if client.returncode != 0 and error is None:
+            error = f"client exit code {client.returncode}"
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            error = error or "server did not terminate"
+        if server.returncode not in (None, 0) and error is None:
+            error = f"server exit code {server.returncode}"
+        if not server_result.is_file() and error is None:
+            error = "missing server result"
+    except (OSError, subprocess.SubprocessError) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        try:
+            scheduler.stop()
+        except (RuntimeError, TimeoutError) as exc:
+            error = error or f"{type(exc).__name__}: {exc}"
+        if client is not None and client.poll() is None:
+            client.terminate()
+            try:
+                client.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                client.kill()
+        if server is not None and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                server.kill()
+        if client_log is not None:
+            client_log.close()
+        if server_log is not None:
+            server_log.close()
+        if key_descriptor is not None:
+            os.close(key_descriptor)
+        for barrier in (
+            server_ready_file,
+            ready_file,
+            start_file,
+            transfer_ready_file,
+            transfer_start_file,
+        ):
+            barrier.unlink(missing_ok=True)
+    _write_json_atomic(attempt_dir / "netem_schedule.json", scheduler.events)
+    if error is not None or not client_result.is_file() or not server_result.is_file():
+        return failed(error or "missing client/server result")
+    try:
+        payload = json.loads(client_result.read_text(encoding="utf-8"))
+        server_payload = json.loads(server_result.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return failed(f"invalid endpoint result: {type(exc).__name__}: {exc}")
+    if payload.get("scenario") != scenario_reference or server_payload.get("scenario") != scenario_reference:
+        return failed("client/server scenario evidence differs from the planned condition")
+    client_transfer_result = payload.get("result")
+    server_transfer_result = server_payload.get("result")
+    client_security = payload.get("security_evidence")
+    server_security = server_payload.get("security_evidence")
+    security_evidence_complete = _security_evidence_complete(
+        client_security,
+        server_security,
+        transport=transport,
+    )
+    if (
+        payload.get("status") != "ok"
+        or server_payload.get("status") != "ok"
+        or not isinstance(client_transfer_result, dict)
+        or not isinstance(server_transfer_result, dict)
+        or not client_transfer_result.get("completed")
+        or not server_transfer_result.get("completed")
+        or not security_evidence_complete
+    ):
+        return failed("endpoint completion or verified security evidence is invalid")
+    if (
+        payload.get("execution_scope") != "linux_three_namespace_netem"
+        or payload.get("network_profile") != profile_name
+        or payload.get("candidate_id") != metadata["candidate_id"]
+        or payload.get("candidate_evaluation_authorization_hash")
+        != metadata["candidate_evaluation_authorization_hash"]
+    ):
+        return failed("remote scope, profile, candidate, or evaluation authorization mismatch")
+    timing = payload.get("timing")
+    timing_fields = (
+        "profile_conditioned_monotonic_ns",
+        "client_handshake_start_monotonic_ns",
+        "client_handshake_end_monotonic_ns",
+        "profile_start_monotonic_ns",
+        "client_transfer_start_monotonic_ns",
+    )
+    if (
+        not isinstance(timing, dict)
+        or not all(isinstance(timing.get(field), int) for field in timing_fields)
+        or [int(timing[field]) for field in timing_fields]
+        != sorted(int(timing[field]) for field in timing_fields)
+    ):
+        return failed("profile/handshake/transfer barrier ordering is invalid")
+    pre_telemetry = payload.get("pre_telemetry")
+    if not isinstance(pre_telemetry, dict):
+        return failed("missing pre-transfer telemetry")
+    atomic_write_json(attempt_dir / "pre_telemetry.json", pre_telemetry)
+    destination_hash = sha256_file(destination) if destination.is_file() else ""
+    endpoint_hashes = {
+        str(client_transfer_result.get("source_sha256", "")),
+        str(client_transfer_result.get("destination_sha256", "")),
+        str(server_transfer_result.get("source_sha256", "")),
+        str(server_transfer_result.get("destination_sha256", "")),
+        source_hash,
+        destination_hash,
+    }
+    if len(endpoint_hashes) != 1 or "" in endpoint_hashes:
+        return failed("source, destination, client and server hashes differ")
+    if transport == "quic" and not (attempt_dir / "client.qlog.json").is_file():
+        return failed("missing QUIC qlog")
+    block_records = payload.get("block_records", [])
+    decisions = payload.get("decisions", [])
+    transitions = payload.get("transitions", [])
+    expected_blocks = int(payload.get("blocks", -1))
+    if not (
+        len(block_records)
+        == len(decisions)
+        == len(transitions)
+        == expected_blocks
+        == int(server_transfer_result.get("blocks_completed", -2))
+        and all(
+            isinstance(transition, dict) and transition.get("scenario_id") == task["scenario_id"]
+            for transition in transitions
+        )
+    ):
+        return failed("endpoint block/decision/transition evidence is incomplete")
+    elapsed_s = float(payload["elapsed_s"])
+    if not math.isfinite(elapsed_s) or elapsed_s <= 0:
+        return failed("endpoint elapsed time is invalid")
+    block_rows = _flatten_blocks(payload, metadata, scheduler.events)
+    exposure_evidence = _profile_exposure_evidence(profile, scheduler.events, block_rows)
+    executed = [int(decision["executed_action_id"]) for decision in decisions]
+    inference = [float(decision["inference_ms"]) for decision in decisions]
+    final_metrics = payload.get("final_transport_metrics", {})
+    if not isinstance(final_metrics, dict):
+        final_metrics = {}
+    outcomes = payload.get("outcome_snapshots", [])
+    cpu_values = [
+        float(snapshot["cpu_percent"])
+        for snapshot in outcomes
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("cpu_percent"), (int, float))
+    ]
+    transfer: dict[str, object] = {
+        **metadata,
+        "status": "ok",
+        "completed": True,
+        "completion_rate": 1.0,
+        "timed_out": False,
+        "elapsed_s": elapsed_s,
+        "attempt_wall_elapsed_s": time.perf_counter() - started,
+        "handshake_s": payload.get("handshake_s"),
+        "blocks": payload.get("blocks"),
+        "dynamic_policy_decisions": len(decisions),
+        "receiver_confirmed_blocks": len(block_records),
+        "source_sha256": source_hash,
+        "destination_sha256": destination_hash,
+        "hash_match": True,
+        "goodput_bps": int(task["file_size_mib"]) * 1024 * 1024 * 8 / elapsed_s,
+        "goodput_mbps": int(task["file_size_mib"]) * 1024 * 1024 * 8 / elapsed_s / 1_000_000,
+        "wire_bytes": int(payload.get("bytes_framed", 0)),
+        "fallback_count": sum(bool(decision.get("fallback_used")) for decision in decisions),
+        "switch_count": sum(left != right for left, right in zip(executed, executed[1:])),
+        "policy_inference_p50_ms": _percentile(inference, 50),
+        "policy_inference_p95_ms": _percentile(inference, 95),
+        "cpu_percent_peak": max(cpu_values) if cpu_values else None,
+        "retransmissions": final_metrics.get("retransmissions"),
+        "pto_count": final_metrics.get("pto_count"),
+        "cwnd_bytes": final_metrics.get("cwnd_bytes"),
+        "bytes_in_flight": final_metrics.get("bytes_in_flight"),
+        "key_mode": key_material.provenance.mode,
+        "predictable_test_key": key_material.provenance.predictable,
+        "security_claim_eligible": (
+            key_material.provenance.security_claim_eligible
+            and security_evidence_complete
+        ),
+        "security_evidence_complete": security_evidence_complete,
+        **exposure_evidence,
+        "policy_version": payload.get("policy_version"),
+        "candidate_model_hash": payload.get("candidate_model_hash"),
+        "reward_schema_hash": payload.get("reward_schema_hash"),
+        "guard_registry_events": json.dumps(payload.get("guard_registry_events", []), sort_keys=True, separators=(",", ":")),
+        "timing": json.dumps(timing, sort_keys=True, separators=(",", ":")),
+        "client_security_evidence": json.dumps(client_security, sort_keys=True, separators=(",", ":")),
+        "server_security_evidence": json.dumps(server_security, sort_keys=True, separators=(",", ":")),
+        "pre_telemetry_path": "pre_telemetry.json",
+        "security_violations": sum(int(item.get("security_violations", 0)) for item in transitions),
+        "illegal_actions": sum(int(item.get("invalid_actions", 0)) for item in transitions),
+        "hash_failures": sum(int(item.get("hash_failures", 0)) for item in transitions),
+        "authentication_failures": sum(int(item.get("authentication_failures", 0)) for item in transitions),
+    }
+    cleanup = {
+        "path": destination.name,
+        "bytes": destination.stat().st_size,
+        "sha256": destination_hash,
+        "hash_verified": True,
+        "deleted": False,
+    }
+    try:
+        destination.unlink()
+        cleanup["deleted"] = True
+        transfer["received_payload_retained"] = False
+    except OSError as exc:
+        cleanup["error"] = f"{type(exc).__name__}: {exc}"
+        transfer["received_payload_retained"] = True
+    atomic_write_json(attempt_dir / "received_cleanup.json", cleanup)
+    return transfer, block_rows
+
+
+def _failure_from_exception(
+    args: argparse.Namespace,
+    task: dict[str, object],
+    *,
+    attempt_number: int,
+    exc: BaseException,
+    platform_metadata: Mapping[str, object],
+) -> dict[str, object]:
+    error = f"{type(exc).__name__}: {exc}"
+    timed_out = isinstance(exc, TimeoutError) or "timeout" in error.lower()
+    platform_class = str(platform_metadata.get("platform_class", "unknown"))
+    result_class = (
+        "wsl2_netns_netem_real_protocol"
+        if platform_class == "WSL2"
+        else "native_linux_netns_netem_real_protocol"
+        if platform_class == "native_linux"
+        else "unsupported_platform_netns_attempt"
+    )
+    method = str(task["method"])
+    return {
+        **task,
+        "method_order": json.dumps(task["method_order"], separators=(",", ":")),
+        "transfer_id": (
+            f"n{int(task['global_index']):07d}-{task['transport']}-{str(task['method']).lower()}-"
+            f"{str(task['task_key'])[:8]}-a{attempt_number:04d}"
+        ),
+        "attempt_number": attempt_number,
+        "backend": f"{task['transport']}_linux_netem",
+        "execution_scope": "linux_three_namespace_netem",
+        "platform_class_required": "WSL2_or_native_linux",
+        "platform_class": platform_class,
+        "result_class": result_class,
+        "environment_binding_hash": platform_metadata.get("environment_binding_hash"),
+        "candidate_id": (
+            _arg(args, "candidate_id")
+            if _registry_candidate_for_method(args, method) is not None
+            else None
+        ),
+        "network_execution": "linux_netns_veth_tc_netem",
+        "measurement_class": "controlled_emulation",
+        "status": "timed_out" if timed_out else "failed",
+        "completed": False,
+        "completion_rate": 0.0,
+        "timed_out": timed_out,
+        "error": error,
+        "security_claim_eligible": False,
+        "profile_exposure_complete": False,
+        "dynamic_claim_eligible": False,
+        "security_evidence_complete": False,
+        "netem_segments_observed": 0,
+        "netem_segment_indices_observed": "[]",
+    }
+
+
+def _merge_skips(output: Path, new_rows: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    path = output / "skipped.json"
+    existing: list[dict[str, object]] = []
+    if path.is_file():
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, list):
+            raise RuntimeError("skipped.json must contain a list")
+        existing = [dict(row) for row in raw if isinstance(row, dict)]
+    by_task = {str(row.get("task_key")): row for row in existing + list(new_rows)}
+    merged = sorted(by_task.values(), key=lambda row: int(row.get("global_index", -1)))
+    atomic_write_json(path, merged)
+    return merged
+
+
+def _rebuild_from_attempts(
+    output: Path,
+    journal: AttemptJournal,
+    *,
+    plan: dict[str, object],
+    expected_tasks: int,
+    analysis_only_count: int,
+    skipped: list[dict[str, object]],
+    timeout_s: float,
+    bootstrap_replicates: int,
+    seed: int,
+) -> dict[str, object]:
+    records = journal.records()
+    effective = journal.effective_by_task()
+    effective_records = sorted(
+        effective.values(),
+        key=lambda row: int(dict(row["task"])["global_index"]),
+    )
+    transfers = [dict(record["transfer"]) for record in effective_records]
+    blocks = [dict(block) for record in effective_records for block in list(record["blocks"])]
+    attempts = [
+        {
+            **dict(record["transfer"]),
+            "attempt_number": record["attempt_number"],
+            "attempt_record_hash": record["record_hash"],
+        }
+        for record in records
+    ]
+    netem_command_rows: list[dict[str, object]] = []
+    qdisc_snapshot_rows: list[dict[str, object]] = []
+    for record in records:
+        task = dict(record["task"])
+        attempt_number = int(record["attempt_number"])
+        attempt_dir = (
+            journal.attempt_root
+            / str(task["task_key"])
+            / f"attempt-{attempt_number:04d}"
+        )
+        command_path = attempt_dir / "netem_commands.json"
+        schedule_path = attempt_dir / "netem_schedule.json"
+        command_payload = (
+            json.loads(command_path.read_text(encoding="utf-8"))
+            if command_path.is_file()
+            else None
+        )
+        schedule_payload = (
+            json.loads(schedule_path.read_text(encoding="utf-8"))
+            if schedule_path.is_file()
+            else None
+        )
+        reference = {
+            "task_key": task["task_key"],
+            "global_index": task["global_index"],
+            "attempt_number": attempt_number,
+        }
+        netem_command_rows.append({
+            **reference,
+            "available": command_payload is not None,
+            "commands": command_payload,
+        })
+        qdisc_snapshot_rows.append({
+            **reference,
+            "available": schedule_payload is not None,
+            "segment_attestations": schedule_payload,
+        })
+    transfer_path = output / "per_transfer.csv"
+    block_path = output / "per_block.csv"
+    attempts_path = output / "attempts.csv"
+    netem_commands_path = output / "netem_commands.jsonl"
+    qdisc_snapshots_path = output / "qdisc_snapshots.jsonl"
+    atomic_write_csv(
+        transfer_path,
+        transfers,
+        fieldnames=None if transfers else (
+            "task_key", "global_index", "transfer_id", "method", "transport",
+            "network_profile", "file_size_mib", "data_type", "repetition",
+            "status", "completed", "timed_out", "elapsed_s", "error",
+        ),
+    )
+    atomic_write_text(
+        netem_commands_path,
+        "".join(
+            canonical_json_bytes(row).decode("utf-8") + "\n"
+            for row in netem_command_rows
+        ),
+    )
+    atomic_write_text(
+        qdisc_snapshots_path,
+        "".join(
+            canonical_json_bytes(row).decode("utf-8") + "\n"
+            for row in qdisc_snapshot_rows
+        ),
+    )
+    atomic_write_csv(
+        block_path,
+        blocks,
+        fieldnames=None if blocks else (
+            "task_key", "transfer_id", "block_id", "method", "transport",
+            "network_profile", "netem_segment", "proposed_action_id",
+            "baseline_action_id", "executed_action_id", "fallback_used",
+            "policy_inference_ms", "duration_s", "reward",
+        ),
+    )
+    atomic_write_csv(
+        attempts_path,
+        attempts,
+        fieldnames=None if attempts else (
+            "task_key", "global_index", "transfer_id", "attempt_number",
+            "attempt_record_hash", "status", "completed", "timed_out", "error",
+        ),
+    )
+    derived = write_matrix_statistics(
+        output,
+        transfers=transfers,
+        blocks=blocks,
+        timeout_cap_s=timeout_s,
+        bootstrap_replicates=bootstrap_replicates,
+        seed=seed,
+        expected_tasks=expected_tasks,
+        analysis_only_count=analysis_only_count,
+    )
+    journal.publish_attempt_history()
+    skipped_path = output / "skipped.json"
+    if not skipped_path.is_file():
+        atomic_write_json(skipped_path, skipped)
+    core = [
+        transfer_path,
+        block_path,
+        attempts_path,
+        netem_commands_path,
+        qdisc_snapshots_path,
+        skipped_path,
+        output / "failures.json",
+        *derived,
+    ]
+    journal.register_files(
+        core,
+        plan_hash=plan["plan_hash"],
+        planned_deployable_transfers=plan["deployable_transfer_count"],
+        planned_analysis_only=plan["analysis_only_count"],
+        selected_deployable_transfers=expected_tasks,
+        selected_analysis_only=analysis_only_count,
+        effective_transfer_count=len(transfers),
+        completed_transfer_count=sum(
+            row.get("status") == "ok" and row.get("completed") is True for row in transfers
+        ),
+        skipped_task_count=len(skipped),
+    )
+    return {
+        "transfers": transfers,
+        "blocks": blocks,
+        "attempts": attempts,
+        "successful": sum(
+            row.get("status") == "ok" and row.get("completed") is True for row in transfers
+        ),
+    }
+
+
+def _legacy_run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, object]:
     config = load_experiment_config(args.config)
     real = config.real_protocols
     if not real.enabled:
@@ -685,10 +1972,25 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
     endpoint = [python, "-m", "sacf_rl.experiments.remote_endpoint"]
     run_index = 0
     with topology:
-        topology.apply_conditions(profiles[selected_profiles[0]].segments[0].conditions)
+        initial_comparison_seed = _paired_condition_seed(
+            config.seed,
+            profile_name=selected_profiles[0],
+            transport=real.transports[0],
+            file_size_mib=real.file_sizes_mib[0],
+            data_type=real.data_types[0],
+            repetition=0,
+        )
+        topology.apply_conditions(
+            profiles[selected_profiles[0]].segments[0].conditions,
+            random_seed=_segment_netem_seed(initial_comparison_seed, 0),
+        )
         validation = topology.validation()
         (output / "netem_ping_validation.txt").write_text(validation["ping"], encoding="utf-8")
         (output / "netem_qdisc_validation.txt").write_text(validation["qdisc"], encoding="utf-8")
+        (output / "netem_initial_validation.json").write_text(
+            json.dumps(validation, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
         for profile_name in selected_profiles:
             profile = profiles[profile_name]
             for method in real.methods:
@@ -966,6 +2268,11 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                                 server_transfer_result = server_payload.get("result")
                                 client_security = payload.get("security_evidence")
                                 server_security = server_payload.get("security_evidence")
+                                security_evidence_complete = _security_evidence_complete(
+                                    client_security,
+                                    server_security,
+                                    transport=transport,
+                                )
                                 if (
                                     payload.get("status") != "ok"
                                     or server_payload.get("status") != "ok"
@@ -973,13 +2280,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                                     or not isinstance(server_transfer_result, dict)
                                     or not client_transfer_result.get("completed")
                                     or not server_transfer_result.get("completed")
-                                    or not isinstance(client_security, dict)
-                                    or not isinstance(server_security, dict)
-                                    or client_security.get("test_only")
-                                    or server_security.get("test_only")
-                                    or not client_security.get("peer_identity_verified")
-                                    or not client_security.get("forward_secrecy_verified")
-                                    or not server_security.get("forward_secrecy_verified")
+                                    or not security_evidence_complete
                                 ):
                                     transfers.append({
                                         **metadata,
@@ -1075,6 +2376,16 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                                         "error": "endpoint block/decision/transition evidence is incomplete",
                                     })
                                     continue
+                                block_rows = _flatten_blocks(
+                                    payload,
+                                    metadata,
+                                    scheduler.events,
+                                )
+                                exposure_evidence = _profile_exposure_evidence(
+                                    profile,
+                                    scheduler.events,
+                                    block_rows,
+                                )
                                 transfer = {
                                     **metadata,
                                     "status": "ok",
@@ -1089,8 +2400,12 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                                     "hash_match": True,
                                     "key_mode": key_material.provenance.mode,
                                     "predictable_test_key": key_material.provenance.predictable,
-                                    "security_claim_eligible": key_material.provenance.security_claim_eligible,
-                                    "netem_segments_applied": len(scheduler.events),
+                                    "security_claim_eligible": (
+                                        key_material.provenance.security_claim_eligible
+                                        and security_evidence_complete
+                                    ),
+                                    "security_evidence_complete": security_evidence_complete,
+                                    **exposure_evidence,
                                     "policy_version": payload.get("policy_version"),
                                     "candidate_model_hash": payload.get("candidate_model_hash"),
                                     "reward_schema_hash": payload.get("reward_schema_hash"),
@@ -1105,7 +2420,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                                     "pre_telemetry_path": "pre_telemetry.json",
                                 }
                                 transfers.append(transfer)
-                                blocks.extend(_flatten_blocks(payload, metadata, scheduler.events))
+                                blocks.extend(block_rows)
     _write_csv(output / "per_transfer.csv", transfers)
     _write_csv(output / "per_block.csv", blocks)
     (output / "skipped.json").write_text(json.dumps(skipped, indent=2, sort_keys=True), encoding="utf-8")
@@ -1150,6 +2465,561 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
     }
 
 
+def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, object]:
+    """Plan or resume a crash-safe, scenario-outer Linux protocol matrix."""
+
+    config_path = Path(args.config).resolve()
+    config = load_experiment_config(config_path)
+    raw_config = _config_extensions(config_path)
+    real = config.real_protocols
+    if not real.enabled:
+        raise ValueError("experiment config has real_protocols.enabled=false")
+    if _arg(args, "retry_failed", False) and not _arg(args, "resume", False):
+        raise ValueError("--retry-failed requires --resume")
+    if float(args.timeout_s) <= 0:
+        raise ValueError("--timeout-s must be positive")
+
+    registry_root_raw = _arg(args, "candidate_registry_root")
+    candidate_id = _arg(args, "candidate_id")
+    candidate_evaluation_authorization_hash = _sha256_argument(
+        _arg(args, "candidate_evaluation_authorization_hash"),
+        label="candidate evaluation authorization hash",
+    )
+    args.candidate_evaluation_authorization_hash = candidate_evaluation_authorization_hash
+    if (registry_root_raw is None) != (candidate_id is None):
+        raise ValueError("--candidate-registry-root and --candidate-id must be supplied together")
+    if candidate_evaluation_authorization_hash is not None and registry_root_raw is None:
+        raise ValueError(
+            "candidate evaluation authorization requires --candidate-registry-root and --candidate-id"
+        )
+    legacy_cql_path = _arg(args, "cql_model_dir")
+    legacy_cql_hash = _arg(args, "expected_candidate_model_hash")
+    if registry_root_raw is None and (legacy_cql_path is not None or legacy_cql_hash is not None):
+        raise ValueError("direct CQL path/hash execution is disabled; use an active candidate registry")
+
+    package_root = Path(__file__).resolve().parents[1]
+    project_root = package_root.parent
+    profile_catalog = load_network_profiles(package_root / "configs" / "network_profiles.yaml")
+    selected_profiles = list(_arg(args, "profiles") or config.network_profiles)
+    missing_profiles = set(selected_profiles) - profile_catalog.keys()
+    if missing_profiles:
+        raise ValueError(f"unknown netem profiles: {sorted(missing_profiles)}")
+
+    only_profiles = None if not _arg(args, "only_profile") else set(args.only_profile)
+    only_transports = None if not _arg(args, "only_transport") else set(args.only_transport)
+    only_methods = None if not _arg(args, "only_method") else set(args.only_method)
+    only_sizes = None if not _arg(args, "only_size") else {int(value) for value in args.only_size}
+    only_contents = None if not _arg(args, "only_content") else set(args.only_content)
+    for supplied, allowed, label in (
+        (only_profiles, set(selected_profiles), "profile"),
+        (only_transports, set(real.transports), "transport"),
+        (only_methods, set(real.methods), "method"),
+        (only_sizes, set(real.file_sizes_mib), "size"),
+        (only_contents, set(real.data_types), "content"),
+    ):
+        if supplied is not None and not supplied <= allowed:
+            raise ValueError(f"--only-{label} contains values outside the configured matrix: {sorted(supplied - allowed)}")
+    selected_method_names = set(real.methods) if only_methods is None else only_methods
+    selected_transport_names = set(real.transports) if only_transports is None else only_transports
+    registry_root = None if registry_root_raw is None else Path(registry_root_raw).resolve()
+    cql_required = "OfflineQ" in selected_method_names or (
+        bool({"Shadow", "Guarded"}.intersection(selected_method_names))
+        and _arg(args, "ppo_model_dir") is None
+    )
+    if args.apply and cql_required and registry_root is None:
+        raise ValueError("applied real-protocol methods require --candidate-registry-root and --candidate-id")
+    if _arg(args, "auto_rollback_active_candidate", False) and registry_root is None:
+        raise ValueError("automatic rollback requires an active candidate registry")
+    if (
+        candidate_evaluation_authorization_hash is not None
+        and _arg(args, "auto_rollback_active_candidate", False)
+    ):
+        raise ValueError("candidate evaluation authorization cannot enable deployment rollback")
+    if args.apply and "quic" in selected_transport_names:
+        require_optional("aioquic", feature="QUIC netem experiments", extra="quic")
+    learned_methods = {"BC", "OfflinePPO", "OfflineQ", "Shadow", "Guarded"}
+    if args.apply and learned_methods.intersection(selected_method_names):
+        require_optional("torch", feature="learned-policy netem experiments", extra="rl")
+    if args.apply and _arg(args, "ppo_model_dir") is not None and {
+        "OfflinePPO", "Shadow", "Guarded"
+    }.intersection(selected_method_names):
+        require_optional("sb3_contrib", feature="PPO netem experiments", extra="rl")
+
+    repository = git_state(project_root)
+    run_environment = environment_metadata()
+    run_environment["environment_binding_hash"] = _environment_binding(run_environment)
+    output = Path(args.output).resolve()
+    if args.apply and repository["dirty"]:
+        if not _arg(args, "resume", False):
+            raise RuntimeError("formal --apply requires a clean git workspace")
+        tracked = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+        if tracked:
+            raise RuntimeError("resume refuses tracked workspace modifications")
+        untracked_outside_output = []
+        for status_line in repository.get("porcelain", []):
+            if not str(status_line).startswith("?? "):
+                continue
+            relative = str(status_line)[3:].strip().strip('"')
+            candidate = (project_root / relative).resolve()
+            if not candidate.is_relative_to(output):
+                untracked_outside_output.append(relative)
+        if untracked_outside_output:
+            raise RuntimeError(
+                "resume refuses untracked files outside its output tree: "
+                + ", ".join(sorted(untracked_outside_output))
+            )
+
+    config_hash = sha256_file(config_path)
+    model_hashes, method_schemas, method_stats, model_details = _model_and_schema_bindings(
+        args,
+        real.methods,
+        package_root=package_root,
+    )
+    scenario_index: dict[str, dict[str, object]] = {}
+    conditions: list[ConditionSpec] = []
+    for profile_name in selected_profiles:
+        profile = profile_catalog[profile_name]
+        for transport in real.transports:
+            for file_size_mib in real.file_sizes_mib:
+                for data_type in real.data_types:
+                    for repetition in range(config.repetitions):
+                        comparison_seed = _paired_condition_seed(
+                            config.seed,
+                            profile_name=profile_name,
+                            transport=transport,
+                            file_size_mib=file_size_mib,
+                            data_type=data_type,
+                            repetition=repetition,
+                        )
+                        domain_label = _scenario_domain_label(
+                            raw_config,
+                            profile_name=profile_name,
+                            file_size_mib=file_size_mib,
+                            fallback=config.domain_label,
+                        )
+                        scenario = _scenario_evidence(
+                            profile=profile,
+                            file_size_mib=file_size_mib,
+                            data_type=data_type,
+                            transport=transport,
+                            repetition=repetition,
+                            comparison_seed=comparison_seed,
+                            domain_label=domain_label,
+                            superblock_size=config.superblock_size,
+                        )
+                        scenario_id = str(scenario["scenario_id"])
+                        previous = scenario_index.setdefault(scenario_id, scenario)
+                        if previous != scenario:
+                            raise RuntimeError("scenario ID collision across different conditions")
+                        conditions.append(ConditionSpec(
+                            scenario_id=scenario_id,
+                            condition_hash=str(scenario["condition_hash"]),
+                            network_profile=profile_name,
+                            transport=transport,
+                            file_size_mib=file_size_mib,
+                            data_type=data_type,
+                            repetition=repetition,
+                            comparison_seed=comparison_seed,
+                            domain_label=domain_label,
+                        ))
+    identity = StateBuilder()
+    plan = build_matrix_plan(
+        conditions,
+        methods=real.methods,
+        base_seed=config.seed,
+        git_commit=str(repository["commit"]),
+        config_hash=config_hash,
+        model_binding_hashes=model_hashes,
+        action_schema_hash=ActionCodec().schema_hash,
+        state_schema_hash=identity.schema_hash,
+        state_stats_hash=identity.stats_hash,
+        method_state_schema_hashes=method_schemas,
+        method_state_stats_hashes=method_stats,
+        method_authorization_hashes={
+            method: (
+                candidate_evaluation_authorization_hash
+                if method in {"OfflineQ", "Shadow", "Guarded"}
+                else None
+            )
+            for method in real.methods
+        },
+    )
+    selected_tasks = select_plan_tasks(
+        plan["tasks"],  # type: ignore[arg-type]
+        only_profiles=only_profiles,
+        only_transports=only_transports,
+        only_methods=only_methods,
+        only_sizes=only_sizes,
+        only_contents=only_contents,
+        start_index=int(_arg(args, "start_index", 0)),
+    )
+    if not selected_tasks:
+        raise ValueError("matrix filters selected zero deployable tasks")
+    selected_scenarios = {str(task["scenario_id"]) for task in selected_tasks}
+    selected_analysis = [
+        row for row in plan["analysis_only"]  # type: ignore[union-attr]
+        if str(row["scenario_id"]) in selected_scenarios
+    ]
+    if candidate_evaluation_authorization_hash is not None:
+        registry_bound_methods = {"OfflineQ", "Shadow", "Guarded"}
+        selected_registry_tasks = [
+            task for task in selected_tasks
+            if str(task["method"]) in registry_bound_methods
+        ]
+        if not selected_registry_tasks:
+            raise ValueError(
+                "candidate evaluation authorization was supplied but no registry-bound method was selected"
+            )
+        cql_details = model_details.get("cql")
+        authorization = (
+            cql_details.get("candidate_evaluation_authorization")
+            if isinstance(cql_details, dict)
+            else None
+        )
+        if not isinstance(authorization, dict):
+            raise RuntimeError("candidate evaluation authorization was not resolved into the model binding")
+        authorization_transport = str(authorization["transport"])
+        invalid = [
+            task for task in selected_registry_tasks
+            if task["domain_label"] != "held_out"
+            or task["transport"] != authorization_transport
+        ]
+        if invalid:
+            first = invalid[0]
+            raise PermissionError(
+                "candidate evaluation tasks require held_out domain and the authorization transport; "
+                f"first invalid task={first['global_index']} domain={first['domain_label']} "
+                f"transport={first['transport']} authorized_transport={authorization_transport}"
+            )
+    selection = {
+        "plan_hash": plan["plan_hash"],
+        "selected_task_count": len(selected_tasks),
+        "selected_analysis_only_count": len(selected_analysis),
+        "start_index": int(_arg(args, "start_index", 0)),
+        "only_profile": sorted(only_profiles or []),
+        "only_transport": sorted(only_transports or []),
+        "only_method": sorted(only_methods or []),
+        "only_size": sorted(only_sizes or []),
+        "only_content": sorted(only_contents or []),
+        "candidate_evaluation_authorization_hash": candidate_evaluation_authorization_hash,
+    }
+
+    resume = bool(_arg(args, "resume", False))
+    if resume and not output.is_dir():
+        raise FileNotFoundError(f"resume output does not exist: {output}")
+    if not resume and output.exists():
+        raise FileExistsError(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with RunLock(output):
+        existing_plan_path = output / "full_matrix_plan.json"
+        if resume:
+            if not existing_plan_path.is_file():
+                raise RuntimeError("resume output is missing full_matrix_plan.json")
+            existing_plan = json.loads(existing_plan_path.read_text(encoding="utf-8"))
+            if existing_plan.get("plan_hash") != plan["plan_hash"]:
+                raise RuntimeError("resume plan hash differs from current git/config/model/schema bindings")
+            existing_environment_path = output / "environment.json"
+            if not existing_environment_path.is_file():
+                raise RuntimeError("resume output is missing environment.json")
+            existing_environment = json.loads(existing_environment_path.read_text(encoding="utf-8"))
+            if existing_environment.get("environment_binding_hash") != run_environment["environment_binding_hash"]:
+                raise RuntimeError("resume environment differs from the frozen dependency/platform binding")
+        else:
+            atomic_write_json(existing_plan_path, plan)
+            atomic_write_json(output / "environment.json", run_environment)
+            atomic_write_json(output / "git_state.json", repository)
+            atomic_write_json(output / "model_freeze_manifest.json", {
+                "git_commit": repository["commit"],
+                "config_hash": config_hash,
+                "action_schema_hash": ActionCodec().schema_hash,
+                "model_bindings": model_details,
+            })
+            atomic_write_json(output / "model_metadata.json", model_details)
+        scope_path = output / "selection_scope.json"
+        if scope_path.is_file():
+            scope = json.loads(scope_path.read_text(encoding="utf-8"))
+            if scope.get("plan_hash") != plan["plan_hash"]:
+                raise RuntimeError("selection scope belongs to another matrix plan")
+            cumulative_task_keys = set(scope.get("selected_task_keys", []))
+            cumulative_analysis_ids = set(scope.get("selected_analysis_ids", []))
+        else:
+            if resume and any((output / "attempts").glob("*/attempt-*/attempt.json")):
+                raise RuntimeError("resume attempts exist but selection_scope.json is missing")
+            cumulative_task_keys = set()
+            cumulative_analysis_ids = set()
+        cumulative_task_keys.update(str(task["task_key"]) for task in selected_tasks)
+        cumulative_analysis_ids.update(str(row["analysis_id"]) for row in selected_analysis)
+        scope = {
+            "schema_version": 1,
+            "plan_hash": plan["plan_hash"],
+            "updated_utc": datetime.now(timezone.utc).isoformat(),
+            "selected_task_count": len(cumulative_task_keys),
+            "selected_analysis_only_count": len(cumulative_analysis_ids),
+            "selected_task_keys": sorted(cumulative_task_keys),
+            "selected_analysis_ids": sorted(cumulative_analysis_ids),
+        }
+        atomic_write_json(scope_path, scope)
+        cumulative_analysis = [
+            row for row in plan["analysis_only"]  # type: ignore[union-attr]
+            if str(row["analysis_id"]) in cumulative_analysis_ids
+        ]
+        # This is the cumulative Oracle view for every selector invocation
+        # accepted into this output journal.
+        atomic_write_json(output / "analysis_only_oracle_plan.json", cumulative_analysis)
+        atomic_write_json(output / "selection.json", selection)
+        plan_topology = LinuxNetemTopology(args.topology_prefix, apply=False)
+        atomic_write_text(
+            output / "netem_plan.txt",
+            plan_topology.printable_plan(profile_catalog[selected_profiles[0]].segments[0].conditions) + "\n",
+        )
+        resolved = config.to_dict()
+        resolved["linux_netem_profiles"] = selected_profiles
+        resolved["scenario_domains"] = raw_config.get("scenario_domains", {})
+        resolved["execution_scope"] = "linux_three_namespace_netem"
+        resolved["apply_requested"] = args.apply
+        resolved["plan_hash"] = plan["plan_hash"]
+        atomic_write_json(output / "resolved_config.json", resolved)
+        atomic_write_text(
+            output / "resolved_config.yaml",
+            yaml.safe_dump(resolved, allow_unicode=True, sort_keys=True),
+        )
+
+        artifact_policy = raw_config.get("artifact_policy", {})
+        if not isinstance(artifact_policy, dict):
+            raise ValueError("artifact_policy must be a mapping")
+        qlog_ratio = float(
+            _arg(args, "qlog_reserve_ratio")
+            if _arg(args, "qlog_reserve_ratio") is not None
+            else artifact_policy.get("qlog_reserve_ratio", 2.0)
+        )
+        structured_bytes = int(
+            _arg(args, "structured_bytes_per_block")
+            if _arg(args, "structured_bytes_per_block") is not None
+            else artifact_policy.get("structured_bytes_per_block", 65536)
+        )
+        safety_factor = float(
+            _arg(args, "disk_safety_factor")
+            if _arg(args, "disk_safety_factor") is not None
+            else artifact_policy.get("disk_safety_factor", 1.25)
+        )
+        dry_estimate = _storage_estimate(
+            selected_tasks,
+            journal=None,
+            superblock_size=config.superblock_size,
+            qlog_reserve_ratio=qlog_ratio,
+            structured_bytes_per_block=structured_bytes,
+            safety_factor=safety_factor,
+            timeout_s=float(args.timeout_s),
+        )
+        atomic_write_json(output / "storage_plan.json", dry_estimate)
+        if not args.apply:
+            return {
+                "status": "dry_run",
+                "output": str(output),
+                "plan": str(output / "netem_plan.txt"),
+                "plan_hash": plan["plan_hash"],
+                "planned_deployable": plan["deployable_transfer_count"],
+                "planned_analysis_only": plan["analysis_only_count"],
+                "selected_deployable": len(selected_tasks),
+                "selected_analysis_only": len(selected_analysis),
+                "cumulative_selected_deployable": len(cumulative_task_keys),
+                "cumulative_selected_analysis_only": len(cumulative_analysis_ids),
+                "estimated_required_free_bytes": dry_estimate["required_free_bytes"],
+                "performance_results_created": False,
+            }
+
+        topology = LinuxNetemTopology(args.topology_prefix, apply=True)
+        if not topology.capability.supported:
+            raise RuntimeError(f"Linux netem execution unavailable: {topology.capability.reason}")
+        journal = AttemptJournal(output)
+        existing_effective = journal.effective_by_task()
+        skip_rows: list[dict[str, object]] = []
+        runnable: list[dict[str, object]] = []
+        for task in selected_tasks:
+            reason = _method_skip_reason(args, str(task["method"]), registry_root)
+            if reason is not None:
+                skip_rows.append({**task, "reason": reason, "unexpected": True})
+                continue
+            current = existing_effective.get(str(task["task_key"]))
+            if current is None:
+                runnable.append(task)
+                continue
+            current_transfer = dict(current["transfer"])
+            if current_transfer.get("status") == "ok" and current_transfer.get("completed") is True:
+                continue
+            if _arg(args, "retry_failed", False):
+                runnable.append(task)
+        skipped = _merge_skips(output, skip_rows)
+        remaining_estimate = _storage_estimate(
+            runnable,
+            journal=journal,
+            superblock_size=config.superblock_size,
+            qlog_reserve_ratio=qlog_ratio,
+            structured_bytes_per_block=structured_bytes,
+            safety_factor=safety_factor,
+            timeout_s=float(args.timeout_s),
+        )
+        minimum_free = int(float(_arg(args, "minimum_free_gib", 0.0)) * 1024**3)
+        required_free = max(int(remaining_estimate["required_free_bytes"]), minimum_free)
+        remaining_estimate["minimum_free_override_bytes"] = minimum_free
+        remaining_estimate["enforced_required_free_bytes"] = required_free
+        remaining_estimate["disk"] = enforce_free_space(output, required_free)
+        atomic_write_json(output / "storage_plan.json", remaining_estimate)
+        journal.register_files([
+            output / "full_matrix_plan.json",
+            output / "analysis_only_oracle_plan.json",
+            output / "environment.json",
+            output / "git_state.json",
+            output / "model_freeze_manifest.json",
+            output / "model_metadata.json",
+            output / "selection.json",
+            output / "selection_scope.json",
+            output / "netem_plan.txt",
+            output / "resolved_config.json",
+            output / "resolved_config.yaml",
+            output / "storage_plan.json",
+            output / "skipped.json",
+        ],
+            plan_hash=plan["plan_hash"],
+            platform_class=run_environment["platform_class"],
+            result_class=(
+                "wsl2_netns_netem_real_protocol"
+                if run_environment["platform_class"] == "WSL2"
+                else "native_linux_netns_netem_real_protocol"
+            ),
+            environment_binding_hash=run_environment["environment_binding_hash"],
+        )
+
+        if not runnable:
+            aggregate = _rebuild_from_attempts(
+                output,
+                journal,
+                plan=plan,
+                expected_tasks=len(cumulative_task_keys),
+                analysis_only_count=len(cumulative_analysis_ids),
+                skipped=skipped,
+                timeout_s=float(args.timeout_s),
+                bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
+                seed=config.seed,
+            )
+            return {
+                "status": "complete",
+                "output": str(output),
+                "plan_hash": plan["plan_hash"],
+                "selected": len(selected_tasks),
+                "transfers": len(aggregate["transfers"]),
+                "successful": aggregate["successful"],
+                "block_rows": len(aggregate["blocks"]),
+                "skipped": len(skipped),
+                "analysis_only_planned": len(selected_analysis),
+                "cumulative_analysis_only_planned": len(cumulative_analysis_ids),
+                "performance_results_created": bool(aggregate["transfers"]),
+            }
+
+        certificates = generate_localhost_certificate(certificate_directory)
+        source_cache: dict[str, tuple[Path, str]] = {}
+        interrupted: BaseException | None = None
+        with topology:
+            first_profile = profile_catalog[str(runnable[0]["network_profile"])]
+            topology.apply_conditions(
+                first_profile.segments[0].conditions,
+                random_seed=_segment_netem_seed(int(runnable[0]["comparison_seed"]), 0),
+            )
+            validation = topology.validation()
+            atomic_write_text(output / "netem_ping_validation.txt", validation["ping"])
+            atomic_write_text(output / "netem_qdisc_validation.txt", validation["qdisc"])
+            atomic_write_json(output / "netem_initial_validation.json", validation)
+            atomic_write_json(
+                output / "namespace_topology.json",
+                _namespace_topology_evidence(topology),
+            )
+            journal.register_files([
+                output / "netem_ping_validation.txt",
+                output / "netem_qdisc_validation.txt",
+                output / "netem_initial_validation.json",
+                output / "namespace_topology.json",
+            ])
+            for task in runnable:
+                attempt_number, attempt_dir = journal.allocate(task)
+                try:
+                    source, source_hash = _ensure_source(journal, task, source_cache)
+                    transfer, blocks = _execute_task(
+                        args,
+                        topology=topology,
+                        profile=profile_catalog[str(task["network_profile"])],
+                        scenario=scenario_index[str(task["scenario_id"])],
+                        task=task,
+                        attempt_number=attempt_number,
+                        attempt_dir=attempt_dir,
+                        source=source,
+                        source_hash=source_hash,
+                        certificates=certificates,
+                        platform_metadata=run_environment,
+                    )
+                except BaseException as exc:
+                    transfer = _failure_from_exception(
+                        args,
+                        task,
+                        attempt_number=attempt_number,
+                        exc=exc,
+                        platform_metadata=run_environment,
+                    )
+                    blocks = []
+                    if not isinstance(exc, Exception):
+                        interrupted = exc
+                journal.commit(
+                    task,
+                    attempt_number=attempt_number,
+                    attempt_dir=attempt_dir,
+                    transfer=transfer,
+                    blocks=blocks,
+                )
+                if interrupted is not None:
+                    break
+        atomic_write_json(output / "netem_cleanup.json", topology.cleanup_evidence)
+        journal.register_files([output / "netem_cleanup.json"])
+        aggregate = _rebuild_from_attempts(
+            output,
+            journal,
+            plan=plan,
+            expected_tasks=len(cumulative_task_keys),
+            analysis_only_count=len(cumulative_analysis_ids),
+            skipped=skipped,
+            timeout_s=float(args.timeout_s),
+            bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
+            seed=config.seed,
+        )
+        if interrupted is not None:
+            raise interrupted
+        forbidden_credentials = [
+            path for path in output.rglob("*")
+            if path.is_file() and path.name in {".transfer-key", "localhost-key.pem"}
+        ]
+        if forbidden_credentials:
+            raise RuntimeError("credential material remained in the experiment artifact tree")
+        return {
+            "status": "complete",
+            "output": str(output),
+            "plan_hash": plan["plan_hash"],
+            "selected": len(selected_tasks),
+            "transfers": len(aggregate["transfers"]),
+            "successful": aggregate["successful"],
+            "block_rows": len(aggregate["blocks"]),
+            "scenarios": len(selected_scenarios),
+            "skipped": len(skipped),
+            "analysis_only_planned": len(selected_analysis),
+            "cumulative_analysis_only_planned": len(cumulative_analysis_ids),
+            "performance_results_created": True,
+        }
+
+
 def run(args: argparse.Namespace) -> dict[str, object]:
     """Execute with certificate material scoped to this call."""
 
@@ -1165,10 +3035,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--apply", action="store_true", help="create namespaces and execute the matrix")
     parser.add_argument("--topology-prefix", default="sacf")
     parser.add_argument("--profiles", nargs="*")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--retry-failed", action="store_true")
+    parser.add_argument("--start-index", type=int, default=0)
+    parser.add_argument("--only-profile", nargs="+")
+    parser.add_argument("--only-transport", nargs="+")
+    parser.add_argument("--only-method", nargs="+")
+    parser.add_argument("--only-size", nargs="+", type=int)
+    parser.add_argument("--only-content", nargs="+")
     parser.add_argument("--ppo-model-dir", type=Path)
     parser.add_argument("--bc-model-path", type=Path)
     parser.add_argument("--candidate-registry-root", type=Path)
     parser.add_argument("--candidate-id")
+    parser.add_argument("--candidate-evaluation-authorization-hash")
     parser.add_argument("--ood-detector-path", type=Path)
     parser.add_argument(
         "--auto-rollback-active-candidate",
@@ -1176,6 +3055,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow Guarded risk triggers to CAS-rollback the selected active candidate",
     )
     parser.add_argument("--timeout-s", type=float, default=300.0)
+    parser.add_argument("--minimum-free-gib", type=float, default=0.0)
+    parser.add_argument("--qlog-reserve-ratio", type=float)
+    parser.add_argument("--structured-bytes-per-block", type=int)
+    parser.add_argument("--disk-safety-factor", type=float)
+    parser.add_argument("--bootstrap-replicates", type=int, default=2000)
     return parser
 
 

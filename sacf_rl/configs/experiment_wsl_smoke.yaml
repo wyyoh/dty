@@ -1,0 +1,40 @@
+schema_version: 1
+run_id: auto
+seed: 20260729
+domain_label: mixed
+repetitions: 1
+superblock_size: 4194304
+file_sizes_mib: [1]
+data_types: [mixed]
+network_profiles: [stable_good, stable_weak, bandwidth_drop, rtt_spike, burst_loss, recovery, mixed_mobile]
+methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, OfflineQ, Shadow, Guarded]
+surrogate: false
+key_mode: secure_random
+scenario_domains:
+  profile_labels:
+    stable_good: in_domain
+    stable_weak: in_domain
+    bandwidth_drop: in_domain
+    rtt_spike: in_domain
+    burst_loss: held_out
+    recovery: held_out
+    mixed_mobile: held_out
+  file_size_labels:
+    1: in_domain
+  precedence: extrapolation_over_held_out_over_in_domain
+analysis_only:
+  methods: [Oracle]
+  status: planned_not_executed
+artifact_policy:
+  reuse_source_by_scenario: true
+  delete_successful_received: true
+  qlog_reserve_ratio: 2.0
+  structured_bytes_per_block: 65536
+  disk_safety_factor: 1.25
+real_protocols:
+  enabled: true
+  execution_scope: linux_netem
+  methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, OfflineQ, Shadow, Guarded]
+  transports: [tls, quic]
+  file_sizes_mib: [1]
+  data_types: [mixed]

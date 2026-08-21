@@ -52,6 +52,11 @@ def test_teacher_dataset_and_masked_behavior_cloning(tmp_path: Path) -> None:
     assert 0.0 <= metrics.validation_accuracy <= 1.0
     assert metrics.validation_mean_predicted_cost is not None
     assert metrics.state_stats_hash == state_stats_hash
+    assert len(metrics.model_sha256) == 64
+    assert len(metrics.reward_schema_hash) == 64
+    assert len(metrics.freeze_manifest_hash) == 64
+    assert (tmp_path / "bc" / "model_freeze_manifest.json").is_file()
+    assert (tmp_path / "bc" / "training_metadata.json").is_file()
     saved_builder = StateBuilder.load(tmp_path / "bc" / "state_schema.json")
     assert saved_builder.is_frozen
     assert saved_builder.stats_hash == state_stats_hash

@@ -269,6 +269,10 @@ def test_async_learner_trains_registers_and_loads_candidate(tmp_path: Path) -> N
     assert (registry.root / record.model_dir / "split_manifest.json").is_file()
     assert (registry.root / record.model_dir / "state_schema.json").is_file()
     assert (registry.root / record.model_dir / "ood_detector.json").is_file()
+    assert (registry.root / record.model_dir / "model_freeze_manifest.json").is_file()
+    assert record.metadata["provenance"]["git_commit"]
+    assert len(record.metadata["provenance"]["config_hash"]) == 64
+    assert record.metadata["learning_rate"] == 1e-3
     model_path = registry.root / record.model_dir / "offline_q_model.pt"
     policy = ShadowModelPolicy(
         model_path,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +16,26 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.state import StateBuilder
+from sacf_rl.common.hashing import sha256_file
+from sacf_rl.common.provenance import (
+    TrainingProvenance,
+    atomic_write_json,
+    canonical_json_hash,
+    capture_training_provenance,
+    freeze_model_directory,
+    verify_model_freeze_manifest,
+)
 from sacf_rl.rl.dataset import TeacherRecord, load_teacher_dataset
+
+
+BEHAVIOR_CLONING_OBJECTIVE_HASH = canonical_json_hash(
+    {
+        "format_version": 1,
+        "algorithm": "masked_behavior_cloning",
+        "reward_used_for_loss": False,
+        "loss": "masked_cross_entropy_teacher_action",
+    }
+)
 
 
 class MaskedBehaviorCloningNetwork(nn.Module):
@@ -52,6 +71,11 @@ class BCMetrics:
     state_stats_hash: str
     split_manifest_path: str
     split_manifest_hash: str
+    model_sha256: str
+    reward_schema_hash: str
+    config_hash: str
+    git_commit: str
+    freeze_manifest_hash: str
     seed: int
 
 
@@ -111,14 +135,6 @@ def _split_by_group(
     return training, validation, training_keys, validation_keys
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _normalization_hash(value: str | None) -> str:
     resolved = StateBuilder().stats_hash if value is None else value
     if len(resolved) != 64 or any(character not in "0123456789abcdef" for character in resolved.lower()):
@@ -137,6 +153,7 @@ def train_behavior_cloning(
     seed: int = 20260729,
     state_stats_hash: str | None = None,
     state_builder: StateBuilder | None = None,
+    provenance: TrainingProvenance | None = None,
 ) -> BCMetrics:
     """Train on masked teacher labels and persist model plus schema metadata."""
 
@@ -155,8 +172,12 @@ def train_behavior_cloning(
         if state_stats_hash is not None and state_builder.stats_hash != _normalization_hash(state_stats_hash):
             raise ValueError("behavioral-cloning StateBuilder statistics mismatch")
         resolved_stats_hash = state_builder.stats_hash
+        resolved_builder = state_builder.clone(frozen=True)
     else:
+        resolved_builder = StateBuilder().freeze()
         resolved_stats_hash = _normalization_hash(state_stats_hash)
+        if resolved_builder.stats_hash != resolved_stats_hash:
+            raise ValueError("non-identity behavioral-cloning statistics require their frozen StateBuilder")
     training, validation, training_keys, validation_keys = _split_by_group(
         records,
         validation_fraction=validation_fraction,
@@ -169,7 +190,7 @@ def train_behavior_cloning(
     manifest_payload: dict[str, object] = {
         "format_version": 1,
         "dataset_name": dataset.name,
-        "dataset_sha256": _sha256_file(dataset),
+        "dataset_sha256": sha256_file(dataset),
         "seed": seed,
         "validation_fraction": validation_fraction,
         "group_fields": ["network_profile", "seed", "episode"],
@@ -180,6 +201,7 @@ def train_behavior_cloning(
         "action_schema_hash": records[0].action_schema_hash,
         "state_schema_hash": records[0].state_schema_hash,
         "state_stats_hash": resolved_stats_hash,
+        "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
     }
     manifest_hash = hashlib.sha256(
         json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -187,10 +209,25 @@ def train_behavior_cloning(
     manifest_payload["split_manifest_hash"] = manifest_hash
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
-    if state_builder is not None:
-        state_builder.save(output / "state_schema.json")
+    resolved_builder.save(output / "state_schema.json")
     manifest_path = output / "split_manifest.json"
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2, sort_keys=True), encoding="utf-8")
+    atomic_write_json(manifest_path, manifest_payload)
+    training_config: dict[str, object] = {
+        "algorithm": "masked_behavior_cloning",
+        "dataset_sha256": manifest_payload["dataset_sha256"],
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "learning_rate": learning_rate,
+        "validation_fraction": validation_fraction,
+        "seed": seed,
+        "action_schema_hash": records[0].action_schema_hash,
+        "state_schema_hash": records[0].state_schema_hash,
+        "state_stats_hash": resolved_stats_hash,
+        "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+    }
+    resolved_provenance = provenance or capture_training_provenance(training_config, seed=seed)
+    if resolved_provenance.config_hash != canonical_json_hash(training_config) or resolved_provenance.seed != seed:
+        raise ValueError("behavioral-cloning provenance does not match the training configuration")
     observation_size = len(records[0].observation)
     action_count = len(records[0].action_mask)
     network = MaskedBehaviorCloningNetwork(observation_size, action_count)
@@ -221,36 +258,80 @@ def train_behavior_cloning(
         if cost is not None:
             predicted_costs.append(float(cost))
 
-    metrics = BCMetrics(
-        training_records=len(training),
-        validation_records=len(validation),
-        training_groups=len(training_keys),
-        validation_groups=len(validation_keys),
-        validation_accuracy=accuracy,
-        validation_legal_rate=legal_rate,
-        validation_cross_entropy=loss,
-        validation_mean_predicted_cost=float(np.mean(predicted_costs)) if predicted_costs else None,
-        action_schema_hash=records[0].action_schema_hash,
-        state_schema_hash=records[0].state_schema_hash,
-        state_stats_hash=resolved_stats_hash,
-        split_manifest_path=str(manifest_path),
-        split_manifest_hash=manifest_hash,
-        seed=seed,
-    )
+    model_path = output / "bc_model.pt"
     torch.save(
         {
             "state_dict": network.state_dict(),
             "observation_size": observation_size,
             "action_count": action_count,
-            "action_schema_hash": metrics.action_schema_hash,
-            "state_schema_hash": metrics.state_schema_hash,
-            "state_stats_hash": metrics.state_stats_hash,
-            "split_manifest_hash": metrics.split_manifest_hash,
-            "state_builder_path": "state_schema.json" if state_builder is not None else None,
+            "action_schema_hash": records[0].action_schema_hash,
+            "state_schema_hash": records[0].state_schema_hash,
+            "state_stats_hash": resolved_stats_hash,
+            "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+            "split_manifest_hash": manifest_hash,
+            "state_builder_path": "state_schema.json",
         },
-        output / "bc_model.pt",
+        model_path,
     )
-    (output / "bc_metrics.json").write_text(json.dumps(asdict(metrics), indent=2, sort_keys=True), encoding="utf-8")
+    model_hash = sha256_file(model_path)
+    training_metadata: dict[str, object] = {
+        "format_version": 1,
+        "algorithm": "masked_behavior_cloning",
+        "model_path": model_path.name,
+        "model_sha256": model_hash,
+        "state_builder_path": "state_schema.json",
+        "split_manifest_path": manifest_path.name,
+        "action_schema_hash": records[0].action_schema_hash,
+        "state_schema_hash": records[0].state_schema_hash,
+        "state_stats_hash": resolved_stats_hash,
+        "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+        "split_manifest_hash": manifest_hash,
+        "dataset_sha256": manifest_payload["dataset_sha256"],
+        "provenance": resolved_provenance.to_dict(),
+        "training_config": training_config,
+        "model_freeze_manifest_path": "model_freeze_manifest.json",
+    }
+    atomic_write_json(output / "training_metadata.json", training_metadata)
+    metrics_values = {
+        "training_records": len(training),
+        "validation_records": len(validation),
+        "training_groups": len(training_keys),
+        "validation_groups": len(validation_keys),
+        "validation_accuracy": accuracy,
+        "validation_legal_rate": legal_rate,
+        "validation_cross_entropy": loss,
+        "validation_mean_predicted_cost": float(np.mean(predicted_costs)) if predicted_costs else None,
+        "action_schema_hash": records[0].action_schema_hash,
+        "state_schema_hash": records[0].state_schema_hash,
+        "state_stats_hash": resolved_stats_hash,
+        "split_manifest_path": str(manifest_path),
+        "split_manifest_hash": manifest_hash,
+        "model_sha256": model_hash,
+        "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+        "config_hash": resolved_provenance.config_hash,
+        "git_commit": resolved_provenance.git_commit,
+        "seed": seed,
+    }
+    # The metrics file participates in the freeze, so it points to the
+    # manifest without embedding the manifest's recursive content hash.
+    atomic_write_json(
+        output / "bc_metrics.json",
+        {**metrics_values, "model_freeze_manifest_path": "model_freeze_manifest.json"},
+    )
+    freeze = freeze_model_directory(
+        output,
+        algorithm="masked_behavior_cloning",
+        primary_artifact=model_path.name,
+        provenance=resolved_provenance,
+        bindings={
+            "action_schema_hash": records[0].action_schema_hash,
+            "state_schema_hash": records[0].state_schema_hash,
+            "state_stats_hash": resolved_stats_hash,
+            "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+            "split_manifest_hash": manifest_hash,
+        },
+    )
+    metrics = BCMetrics(**{**metrics_values, "freeze_manifest_hash": freeze.freeze_manifest_hash})
     return metrics
 
 
@@ -263,12 +344,33 @@ def load_behavior_cloning(
 ) -> MaskedBehaviorCloningNetwork:
     """Load only when action and state schemas match the current runtime."""
 
-    payload = torch.load(model_path, map_location="cpu", weights_only=True)
+    path = Path(model_path)
+    freeze = verify_model_freeze_manifest(path.parent)
+    if freeze.algorithm != "masked_behavior_cloning" or freeze.primary_artifact != path.name:
+        raise ValueError("behavioral-cloning freeze manifest identity mismatch")
+    metadata_path = path.with_name("training_metadata.json")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("model_sha256") != sha256_file(path)
+        or metadata.get("model_freeze_manifest_path") != "model_freeze_manifest.json"
+    ):
+        raise ValueError("behavioral-cloning model content hash mismatch")
+    payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload["action_schema_hash"] != codec.schema_hash or payload["state_schema_hash"] != state_schema_hash:
         raise ValueError("behavioral-cloning schema mismatch")
     expected_stats_hash = _normalization_hash(state_stats_hash)
     if payload.get("state_stats_hash") != expected_stats_hash:
         raise ValueError("behavioral-cloning normalization mismatch")
+    expected_bindings = {
+        "action_schema_hash": codec.schema_hash,
+        "state_schema_hash": state_schema_hash,
+        "state_stats_hash": expected_stats_hash,
+        "reward_schema_hash": BEHAVIOR_CLONING_OBJECTIVE_HASH,
+        "split_manifest_hash": payload.get("split_manifest_hash"),
+    }
+    if freeze.bindings != expected_bindings or any(metadata.get(key) != value for key, value in expected_bindings.items()):
+        raise ValueError("behavioral-cloning frozen metadata binding mismatch")
     if payload["action_count"] != len(codec):
         raise ValueError("behavioral-cloning action count mismatch")
     network = MaskedBehaviorCloningNetwork(payload["observation_size"], payload["action_count"])

@@ -20,6 +20,13 @@ from sacf_rl.online.registry import CandidateRegistry
 from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.common.hashing import sha256_file
+from sacf_rl.common.provenance import (
+    TrainingProvenance,
+    atomic_write_json,
+    canonical_json_hash,
+    capture_training_provenance,
+    freeze_model_directory,
+)
 from sacf_rl.rl.behavior_cloning import MaskedBehaviorCloningNetwork
 
 
@@ -137,6 +144,7 @@ def train_conservative_offline_q(
     seed: int = 20260729,
     validation_fraction: float = 0.2,
     state_builder: StateBuilder | None = None,
+    provenance: TrainingProvenance | None = None,
 ) -> dict[str, object]:
     """Train masked discrete CQL from rewards of actions that actually ran.
 
@@ -173,6 +181,21 @@ def train_conservative_offline_q(
     validation_hashes, validation_tensors = _validated_tensors(validation_records)
     if training_hashes != hashes or validation_hashes != hashes:
         raise RuntimeError("offline split changed schema compatibility")
+    dataset_hash = _dataset_hash(records)
+    training_config: dict[str, object] = {
+        "algorithm": "discrete_cql",
+        "epochs": epochs,
+        "learning_rate": learning_rate,
+        "gamma": gamma,
+        "conservative_weight": conservative_weight,
+        "seed": seed,
+        "validation_fraction": validation_fraction,
+        "dataset_sha256": dataset_hash,
+        **hashes,
+    }
+    resolved_provenance = provenance or capture_training_provenance(training_config, seed=seed)
+    if resolved_provenance.config_hash != canonical_json_hash(training_config) or resolved_provenance.seed != seed:
+        raise ValueError("offline CQL provenance does not match the training configuration")
     observations, masks, actions, rewards, next_observations, next_masks, dones = tensors
     if observations.shape[0] + next_observations.shape[0] < 4:
         raise ValueError("offline CQL OOD calibration requires at least four training states")
@@ -233,7 +256,7 @@ def train_conservative_offline_q(
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest_payload: dict[str, object] = {
         "format_version": 1,
-        "dataset_sha256": _dataset_hash(records),
+        "dataset_sha256": dataset_hash,
         "seed": seed,
         "validation_fraction": validation_fraction,
         "group_fields": ["network_profile", "seed", "episode_id"],
@@ -247,9 +270,7 @@ def train_conservative_offline_q(
         json.dumps(manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     manifest_payload["split_manifest_hash"] = split_manifest_hash
-    (output_dir / "split_manifest.json").write_text(
-        json.dumps(manifest_payload, indent=2, sort_keys=True), encoding="utf-8"
-    )
+    atomic_write_json(output_dir / "split_manifest.json", manifest_payload)
     resolved_builder.save(output_dir / "state_schema.json")
     model_path = output_dir / "offline_q_model.pt"
     torch.save(
@@ -273,6 +294,7 @@ def train_conservative_offline_q(
     )
     ood_detector = OODDetector.fit(
         ood_observations,
+        action_schema_hash=hashes["action_schema_hash"],
         state_schema_hash=hashes["state_schema_hash"],
         state_stats_hash=hashes["state_stats_hash"],
         split_manifest_hash=split_manifest_hash,
@@ -283,6 +305,7 @@ def train_conservative_offline_q(
     ood_detector.save(ood_detector_path)
     ood_binding = {
         "detector_hash": ood_detector.detector_hash,
+        "action_schema_hash": hashes["action_schema_hash"],
         "split_manifest_hash": split_manifest_hash,
         "candidate_model_hash": candidate_model_hash,
         "state_schema_hash": hashes["state_schema_hash"],
@@ -298,6 +321,9 @@ def train_conservative_offline_q(
         "training_groups": len(training_keys),
         "validation_groups": len(validation_keys),
         "epochs": epochs,
+        "learning_rate": learning_rate,
+        "seed": seed,
+        "validation_fraction": validation_fraction,
         "gamma": gamma,
         "conservative_weight": conservative_weight,
         "final_loss": final_loss,
@@ -321,14 +347,29 @@ def train_conservative_offline_q(
         "uses_reward": True,
         "uses_next_state": True,
         "unexecuted_proposals_used_for_reward_loss": False,
+        "dataset_sha256": dataset_hash,
+        "provenance": resolved_provenance.to_dict(),
+        "training_config": training_config,
+        "model_freeze_manifest_path": "model_freeze_manifest.json",
         "behavior_policy_counts": {
             policy: sum(record.behavior_policy_id == policy for record in records)
             for policy in sorted({record.behavior_policy_id for record in records})
         },
         **hashes,
     }
-    (output_dir / "training_metadata.json").write_text(
-        json.dumps(metadata, indent=2, sort_keys=True), encoding="utf-8"
+    atomic_write_json(output_dir / "training_metadata.json", metadata)
+    freeze_model_directory(
+        output_dir,
+        algorithm="discrete_cql",
+        primary_artifact=model_path.name,
+        provenance=resolved_provenance,
+        bindings={
+            "action_schema_hash": hashes["action_schema_hash"],
+            "state_schema_hash": hashes["state_schema_hash"],
+            "state_stats_hash": hashes["state_stats_hash"],
+            "reward_schema_hash": hashes["reward_schema_hash"],
+            "split_manifest_hash": split_manifest_hash,
+        },
     )
     return metadata
 

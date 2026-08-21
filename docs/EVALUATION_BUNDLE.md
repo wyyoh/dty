@@ -68,4 +68,22 @@ The CLI deliberately separates evaluation from activation. Run `offline-gate` fi
 
 The evaluator and registry storage are trusted local components. Canonical hashes prove that the imported rows, candidate artifacts, split and pinned FCST implementation have not changed after validation; hashes alone do not prove that a hostile evaluator measured the reported transfers. Keep the registry under restricted operating-system permissions. If evidence crosses an untrusted machine or operator boundary, add an external signature or append-only attestation service before treating promotion as a production authorization decision.
 
-Before constructing the canonical rows, the trusted evaluator is responsible for rejecting any source run that is not a held-out Linux three-namespace netem execution. It must verify the transport/backend and domain label, the candidate `policy_version` and model hash, the FCST method identity, paired condition hashes, verified TLS/QUIC peer and forward-secrecy evidence, successful source/destination SHA-256 equality, and the run/config/code manifests. Surrogate, localhost, unshaped, incomplete, hash-mismatched, or falsely security-eligible deterministic-key rows must not be converted into promotion evidence. The current bundle schema records hashes supplied by that trusted evaluator; it does not provide an external attestation of those source checks.
+Use `online.evaluation_builder.build_evaluation_bundle` to verify one completed Linux matrix root. For the normal TLS+QUIC promotion workflow, use `build_evaluation_bundle_from_runs` with one separately authorized root per transport. The multi-run constructor invokes the complete single-run verifier for every child, requires identical candidate, code, config, split, evaluator and pinned-baseline bindings, rejects overlapping condition pairs, and emits one joint bundle. The verifier checks incremental run and attempt manifests, immutable client/server results, per-transfer/per-block agreement, the clean Git-bound plan, `linux_three_namespace_netem` scope, `held_out` domain, real TLS 1.3 or QUIC-TLS security evidence, secure-random key eligibility, source/destination hashes, complete receiver receipts, reward-to-executed-action binding, exact FCST pairing, candidate model/policy/reward identities, and separation from every training or validation `(network_profile, seed)` group. A failed, timed-out, deterministic-key, unmanifested, unpaired, or altered row makes construction fail; rows are never silently removed.
+
+An inactive CQL candidate is readable only through an explicit evaluation capability:
+
+```python
+authorization = registry.authorize_candidate_evaluation(
+    candidate_id,
+    execution_scope="linux_three_namespace_netem",
+    domain_label="held_out",
+    transport="tls",  # issue a separate capability for QUIC
+    explicit_authorization=True,
+)
+```
+
+The runner passes only the registry-owned `authorization_hash` across the process boundary and records it in both the candidate `per_transfer` row and `client.json`. The endpoint resolves it with `candidate_evaluation_model_directory`; it cannot use that capability after the record becomes approved or active. Deployment continues to use `model_directory(..., require_active=True)`. Test fixtures exercise this path but are not performance evidence.
+
+The public workflow is `offline-authorize-evaluation` for TLS and QUIC,
+two filtered `linux-netem --apply` runs, `offline-build-bundle`,
+`offline-gate`, evidence review, and `offline-promote`.

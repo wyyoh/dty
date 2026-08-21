@@ -129,28 +129,30 @@ OfflineQ 候选晋升只接受一个联合 `EvaluationBundle`。该文件包含�
   --bc-model-path '.\artifacts\models\smoke\bc\bc_model.pt'
 ```
 
-完整矩阵采用 2/8/12 MiB、三类内容、三个未见网络 profile 和八次重复，定义在 `sacf_rl/configs/experiment_full.yaml`。该配置把真实协议范围固定为 Linux 三命名空间 netem；常规 `experiment` 命令会跳过这部分，防止把 localhost 结果写成弱网结果。
+`experiment_full.yaml` 保留 2/8/12 MiB 的 surrogate/旧兼容评估定义。正式 WSL2 协议实验使用独立的三级配置：`experiment_wsl_smoke.yaml`、`experiment_wsl_medium.yaml` 和 `experiment_wsl_full.yaml`。其中 full 固定为 7 profile × 2 transport × 10 个可部署方法 × 3 文件规模 × 3 内容类型 × 8 次重复，共 10,080 次物理传输；另有 1,008 条 Oracle analysis-only 计划，不会伪装成在线传输。
 
 在任意平台生成 Linux 实验计划，不产生性能 CSV：
 
 ```powershell
 & '.\.venv_route_b\Scripts\python.exe' -m sacf_rl linux-netem `
-  --config '.\sacf_rl\configs\experiment_full.yaml' `
+  --config '.\sacf_rl\configs\experiment_wsl_full.yaml' `
   --output '.\artifacts\netem-plan'
 ```
 
 在具备 root、`ip` 和 `tc` 的 Linux 主机执行真实矩阵：
 
 ```bash
-python -m sacf_rl linux-netem \
-  --config sacf_rl/configs/experiment_full.yaml \
-  --output artifacts/linux-netem-full --apply \
-  --ppo-model-dir artifacts/models/full/ppo \
-  --bc-model-path artifacts/models/full/bc/bc_model.pt \
-  --candidate-registry-root artifacts/models/full/candidate-registry
+export SACF_TC_BINARY=/root/research/toolchains/iproute2-6.18.0/tc/tc
+sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
+  --config sacf_rl/configs/experiment_wsl_smoke.yaml \
+  --output artifacts/smoke-matrix/run-001 --apply \
+  --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt \
+  --candidate-registry-root artifacts/models/frozen/candidate-registry \
+  --candidate-id <active-candidate-id>
 ```
 
-执行器创建 client/router/server 三个 namespace，在 router 两侧独立整形，验证路由、ping 和 qdisc 后再启动跨进程 TLS/QUIC。每个超块保存策略决定、接收端回执、TCP_INFO/QUIC 恢复指标和完整 RL transition。真实 OfflineQ/CQL 执行只接受注册表中已通过门禁并激活的候选；公共 CLI 拒绝用目录路径绕过注册表。
+先通过 smoke，再依次改用 medium 和 full 配置。长矩阵支持 `--resume`、`--retry-failed`、`--start-index` 和全部 `--only-*` 选择器。执行器创建 client/router/server 三个 namespace，在 router 两侧独立整形，验证路由、ping 和 qdisc 后再启动跨进程 TLS/QUIC。每个超块保存策略决定、接收端回执、TCP_INFO/QUIC 恢复指标和完整 RL transition。真实 OfflineQ/CQL 执行只接受注册表中已通过门禁并激活的候选；公共 CLI 拒绝用目录路径绕过注册表。完整运行手册见 `docs/WSL2_MATRIX_EXECUTION.md`。
 
 基准矩阵默认不改变候选注册表。部署演练可显式增加 `--auto-rollback-active-candidate`；当前真实成功块遥测已接线的回滚触发包括持续吞吐退化、超时/PTO、非法动作和 OOD。触发后会以当前候选 ID 做 compare-and-swap 校验，回滚注册表中的候选，并将当前传输锁存到基线策略，后续超块不再调用已撤销候选。回滚事件写入传输结果。接收端认证或解码导致传输直接失败时，当前协议会终止该次传输，不将该失败表述为已执行的在线回滚。
 

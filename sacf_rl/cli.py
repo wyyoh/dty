@@ -468,6 +468,55 @@ def _offline_gate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _offline_authorize_evaluation(args: argparse.Namespace) -> int:
+    """Issue one explicit, transport-scoped capability for an inactive candidate."""
+
+    from sacf_rl.online.registry import CandidateRegistry
+
+    registry = CandidateRegistry(args.registry_root)
+    authorization = registry.authorize_candidate_evaluation(
+        args.candidate_id,
+        execution_scope="linux_three_namespace_netem",
+        domain_label="held_out",
+        transport=args.transport,
+        explicit_authorization=bool(args.explicit_authorization),
+    )
+    print(json.dumps(authorization.to_dict(), ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def _offline_build_bundle(args: argparse.Namespace) -> int:
+    """Build one canonical gate bundle from one or more verified run roots."""
+
+    from sacf_rl.online.evaluation_builder import (
+        build_evaluation_bundle_from_runs,
+        write_evaluation_bundle,
+    )
+    from sacf_rl.online.registry import CandidateRegistry
+
+    if len(args.run_root) != len(args.authorization_hash):
+        raise ValueError(
+            "--run-root and --authorization-hash must be supplied the same number of times"
+        )
+    registry = CandidateRegistry(args.registry_root)
+    bundle = build_evaluation_bundle_from_runs(
+        registry,
+        tuple(zip(args.run_root, args.authorization_hash, strict=True)),
+        candidate_id=args.candidate_id,
+    )
+    write_evaluation_bundle(args.output, bundle)
+    print(json.dumps({
+        "candidate_id": bundle.candidate_id,
+        "candidate_model_hash": bundle.candidate_model_hash,
+        "paired_rows": len(bundle.candidate_rows),
+        "run_roots": [str(path.resolve()) for path in args.run_root],
+        "run_manifest_hash": bundle.run_manifest_hash,
+        "evidence_hash": bundle.evidence_hash,
+        "output": str(args.output.resolve()),
+    }, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
 def _offline_promote(args: argparse.Namespace) -> int:
     """Activate one approved candidate after evidence-specific human approval."""
 
@@ -507,10 +556,25 @@ def _linux_netem(args: argparse.Namespace) -> int:
         from sacf_rl.online.registry import CandidateRegistry
 
         registry = CandidateRegistry(args.candidate_registry_root)
-        args.candidate_id = registry.active_id if args.candidate_id is None else args.candidate_id
-        if args.candidate_id is None:
-            raise ValueError("candidate registry has no active candidate")
-        registry.model_directory(args.candidate_id, require_active=True)
+        evaluation_authorization = getattr(
+            args, "candidate_evaluation_authorization_hash", None
+        )
+        if evaluation_authorization is not None:
+            if args.candidate_id is None:
+                raise ValueError(
+                    "candidate evaluation requires an explicit --candidate-id"
+                )
+            # The Linux runner validates this scoped capability against the
+            # candidate, held-out domain and selected transport. Evaluation is
+            # deliberately allowed before promotion, so ACTIVE is not required
+            # at this outer dispatch layer.
+        else:
+            args.candidate_id = (
+                registry.active_id if args.candidate_id is None else args.candidate_id
+            )
+            if args.candidate_id is None:
+                raise ValueError("candidate registry has no active candidate")
+            registry.model_directory(args.candidate_id, require_active=True)
     payload = run(args)
     print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
     return 0
@@ -617,6 +681,31 @@ def build_parser() -> argparse.ArgumentParser:
     offline.add_argument("--parent-id", default=None)
     offline.set_defaults(handler=_offline_learn)
 
+    authorize = subparsers.add_parser(
+        "offline-authorize-evaluation",
+        help="issue an explicit held-out TLS or QUIC evaluation capability",
+    )
+    authorize.add_argument("--registry-root", type=Path, required=True)
+    authorize.add_argument("--candidate-id", required=True)
+    authorize.add_argument("--transport", choices=("tls", "quic"), required=True)
+    authorize.add_argument(
+        "--explicit-authorization",
+        action="store_true",
+        help="required acknowledgement that an inactive candidate will execute in the isolated evaluator",
+    )
+    authorize.set_defaults(handler=_offline_authorize_evaluation)
+
+    bundle = subparsers.add_parser(
+        "offline-build-bundle",
+        help="verify one or more real held-out run roots and build a canonical gate bundle",
+    )
+    bundle.add_argument("--registry-root", type=Path, required=True)
+    bundle.add_argument("--candidate-id", required=True)
+    bundle.add_argument("--run-root", type=Path, action="append", required=True)
+    bundle.add_argument("--authorization-hash", action="append", required=True)
+    bundle.add_argument("--output", type=Path, required=True)
+    bundle.set_defaults(handler=_offline_build_bundle)
+
     gate = subparsers.add_parser(
         "offline-gate",
         help="verify paired raw evaluation evidence and record an approval decision",
@@ -654,10 +743,23 @@ def build_parser() -> argparse.ArgumentParser:
     netem.add_argument("--apply", action="store_true")
     netem.add_argument("--topology-prefix", default="sacf")
     netem.add_argument("--profiles", nargs="*")
+    netem.add_argument("--resume", action="store_true")
+    netem.add_argument("--retry-failed", action="store_true")
+    netem.add_argument("--start-index", type=int, default=0)
+    netem.add_argument("--only-profile", nargs="+")
+    netem.add_argument("--only-transport", nargs="+")
+    netem.add_argument("--only-method", nargs="+")
+    netem.add_argument("--only-size", nargs="+", type=int)
+    netem.add_argument("--only-content", nargs="+")
     netem.add_argument("--ppo-model-dir", type=Path)
     netem.add_argument("--bc-model-path", type=Path)
     netem.add_argument("--candidate-registry-root", type=Path)
-    netem.add_argument("--candidate-id", default=None, help="defaults to the active registry candidate")
+    netem.add_argument(
+        "--candidate-id",
+        default=None,
+        help="registry candidate ID; must be active unless an evaluation authorization is supplied",
+    )
+    netem.add_argument("--candidate-evaluation-authorization-hash")
     netem.add_argument("--ood-detector-path", type=Path)
     netem.add_argument(
         "--auto-rollback-active-candidate",
@@ -665,6 +767,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="allow Guarded risk triggers to CAS-rollback the selected active candidate",
     )
     netem.add_argument("--timeout-s", type=float, default=300.0)
+    netem.add_argument("--minimum-free-gib", type=float, default=0.0)
+    netem.add_argument("--qlog-reserve-ratio", type=float)
+    netem.add_argument("--structured-bytes-per-block", type=int)
+    netem.add_argument("--disk-safety-factor", type=float)
+    netem.add_argument("--bootstrap-replicates", type=int, default=2000)
     netem.set_defaults(handler=_linux_netem)
     return parser
 

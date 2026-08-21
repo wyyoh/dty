@@ -681,9 +681,16 @@ def test_remote_quic_endpoints_preserve_receiver_confirmed_evidence(tmp_path: Pa
     assert payload["block_records"][0]["receipt"]["plain_bytes"] == source.stat().st_size
     assert payload["security_evidence"]["endpoint_role"] == "client"
     assert payload["security_evidence"]["peer_identity_verified"] is True
+    assert payload["security_evidence"]["negotiated_protocol"] == "QUICv1/TLS1.3"
+    assert payload["security_evidence"]["negotiated_quic_version"] == 1
+    assert payload["transport_runtime"]["configured_supported_versions"] == [1]
+    assert payload["transport_runtime"]["negotiated_version_name"] == "VERSION_1"
+    assert payload["transport_runtime"]["version_pin_enforced"] is True
+    assert payload["transport_runtime"]["aioquic_version"] == "1.3.0"
     server_payload = json.loads((tmp_path / "server.json").read_text(encoding="utf-8"))
     assert server_payload["scenario"] == SCENARIO_REFERENCE
     assert server_payload["security_evidence"]["endpoint_role"] == "server"
     assert server_payload["security_evidence"]["peer_identity_verified"] is False
+    assert server_payload["security_evidence"]["negotiated_quic_version"] == 1
     assert Path(payload["qlog_path"]).is_file()
     assert sha256_file(source) == sha256_file(tmp_path / "received.bin")

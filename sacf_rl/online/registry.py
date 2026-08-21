@@ -17,6 +17,7 @@ from typing import Iterator, Mapping
 import uuid
 
 from sacf_rl.common.hashing import sha256_bytes
+from sacf_rl.common.provenance import atomic_write_json, verify_model_freeze_manifest
 from sacf_rl.online.evidence import (
     EvidenceReference,
     EvaluationBundle,
@@ -80,6 +81,89 @@ class CandidateRecord:
     evidence_hash: str | None
     gate_config_hash: str | None
     rollback_reason: str | None
+
+
+CANDIDATE_EVALUATION_SCOPE = "linux_three_namespace_netem"
+CANDIDATE_EVALUATION_DOMAIN = "held_out"
+CANDIDATE_EVALUATION_PURPOSE = "candidate_evaluation_only"
+CANDIDATE_EVALUATION_TRANSPORTS = frozenset({"tls", "quic"})
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateEvaluationAuthorization:
+    """Tamper-evident, evaluation-only access to one inactive candidate."""
+
+    candidate_id: str
+    candidate_model_hash: str
+    artifact_manifest_hash: str
+    split_manifest_hash: str
+    reward_schema_hash: str
+    policy_version: str
+    execution_scope: str
+    domain_label: str
+    transport: str
+    purpose: str
+    issued_utc: str
+    authorization_hash: str
+
+    def unsigned_dict(self) -> dict[str, object]:
+        return {
+            "candidate_id": self.candidate_id,
+            "candidate_model_hash": self.candidate_model_hash,
+            "artifact_manifest_hash": self.artifact_manifest_hash,
+            "split_manifest_hash": self.split_manifest_hash,
+            "reward_schema_hash": self.reward_schema_hash,
+            "policy_version": self.policy_version,
+            "execution_scope": self.execution_scope,
+            "domain_label": self.domain_label,
+            "transport": self.transport,
+            "purpose": self.purpose,
+            "issued_utc": self.issued_utc,
+        }
+
+    def __post_init__(self) -> None:
+        for name in (
+            "candidate_model_hash",
+            "artifact_manifest_hash",
+            "split_manifest_hash",
+            "reward_schema_hash",
+            "authorization_hash",
+        ):
+            if not is_sha256(getattr(self, name)):
+                raise ValueError(f"candidate evaluation {name} is invalid")
+        if (
+            not self.candidate_id
+            or self.policy_version != f"cql:{self.candidate_model_hash}"
+            or self.execution_scope != CANDIDATE_EVALUATION_SCOPE
+            or self.domain_label != CANDIDATE_EVALUATION_DOMAIN
+            or self.transport not in CANDIDATE_EVALUATION_TRANSPORTS
+            or self.purpose != CANDIDATE_EVALUATION_PURPOSE
+            or self.authorization_hash != sha256_bytes(canonical_json_bytes(self.unsigned_dict()))
+        ):
+            raise ValueError("candidate evaluation authorization is malformed or changed")
+
+    def to_dict(self) -> dict[str, object]:
+        return {**self.unsigned_dict(), "authorization_hash": self.authorization_hash}
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object]) -> "CandidateEvaluationAuthorization":
+        required = {
+            "candidate_id",
+            "candidate_model_hash",
+            "artifact_manifest_hash",
+            "split_manifest_hash",
+            "reward_schema_hash",
+            "policy_version",
+            "execution_scope",
+            "domain_label",
+            "transport",
+            "purpose",
+            "issued_utc",
+            "authorization_hash",
+        }
+        if set(raw) != required:
+            raise ValueError("candidate evaluation authorization fields are not canonical")
+        return cls(**{name: raw[name] for name in required})  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,12 +485,14 @@ class CandidateRegistry:
         snapshot = cls._snapshot_files(directory)
         required = {
             "offline_q_model.pt",
+            "ood_detector.json",
             "split_manifest.json",
             "state_schema.json",
             "training_metadata.json",
+            "model_freeze_manifest.json",
         }
         if not required.issubset(snapshot):
-            raise ValueError("candidate is missing model, split, state, or training metadata artifacts")
+            raise ValueError("candidate is missing model, OOD, split, state, metadata, or freeze artifacts")
 
         persisted_metadata = strict_json_object(
             snapshot["training_metadata.json"],
@@ -462,6 +548,41 @@ class CandidateRegistry:
             if split.get(name) != value:
                 raise ValueError(f"candidate split {name} binding mismatch")
         split_groups = validated_split_groups(split)
+
+        freeze = verify_model_freeze_manifest(directory)
+        if (
+            freeze.algorithm != "discrete_cql"
+            or freeze.primary_artifact != "offline_q_model.pt"
+            or freeze.primary_artifact_sha256 != candidate_model_hash
+            or freeze.bindings != {**derived, "split_manifest_hash": split_manifest_hash}
+            or metadata.get("provenance") != freeze.provenance
+            or metadata.get("model_freeze_manifest_path") != "model_freeze_manifest.json"
+        ):
+            raise ValueError("candidate model freeze manifest binding mismatch")
+
+        from sacf_rl.control_plane.risk import OODDetector
+
+        ood_binding = metadata.get("ood_binding")
+        expected_ood_binding = {
+            "detector_hash": metadata.get("ood_detector_hash"),
+            "split_manifest_hash": split_manifest_hash,
+            "candidate_model_hash": candidate_model_hash,
+            **derived,
+        }
+        if metadata.get("ood_detector_path") != "ood_detector.json" or ood_binding != expected_ood_binding:
+            raise ValueError("candidate OOD metadata binding mismatch")
+        detector = OODDetector.load(
+            directory / "ood_detector.json",
+            action_schema_hash=action_schema_hash,
+            state_schema_hash=state_schema_hash,
+            state_stats_hash=state_stats_hash,
+            split_manifest_hash=split_manifest_hash,
+            candidate_model_hash=candidate_model_hash,
+            reward_schema_hash=reward_schema_hash,
+            require_candidate_binding=True,
+        )
+        if metadata.get("ood_detector_hash") != detector.detector_hash:
+            raise ValueError("candidate OOD detector content hash mismatch")
 
         entries = [
             {"path": path, "size": len(data), "sha256": sha256_bytes(data)}
@@ -599,6 +720,136 @@ class CandidateRegistry:
         if any(raw.get(name) != value for name, value in expected.items()):
             raise ValueError("registered candidate artifacts changed after registration")
         return path, bindings
+
+    def authorize_candidate_evaluation(
+        self,
+        candidate_id: str,
+        *,
+        execution_scope: str,
+        domain_label: str,
+        transport: str,
+        explicit_authorization: bool = False,
+    ) -> CandidateEvaluationAuthorization:
+        """Authorize one inactive candidate only for controlled held-out evaluation."""
+
+        if explicit_authorization is not True:
+            raise PermissionError("candidate evaluation requires explicit_authorization=True")
+        if execution_scope != CANDIDATE_EVALUATION_SCOPE:
+            raise ValueError("candidate evaluation requires linux_three_namespace_netem")
+        if domain_label != CANDIDATE_EVALUATION_DOMAIN:
+            raise ValueError("candidate evaluation requires the held_out domain")
+        if transport not in CANDIDATE_EVALUATION_TRANSPORTS:
+            raise ValueError("candidate evaluation transport must be real TLS or QUIC")
+        with self._guard():
+            payload = self._read_unlocked()
+            candidates = payload["candidates"]
+            if not isinstance(candidates, dict) or candidate_id not in candidates:
+                raise KeyError(candidate_id)
+            raw = candidates[candidate_id]
+            if not isinstance(raw, dict):
+                raise ValueError("candidate registry record is malformed")
+            if raw.get("status") not in {
+                CandidateStatus.CANDIDATE.value,
+                CandidateStatus.REJECTED.value,
+            } or payload.get("active_id") == candidate_id:
+                raise PermissionError("only an inactive candidate or rejected model may be evaluated")
+            _, bindings = self._validate_record_artifacts_unlocked(raw)
+            unsigned: dict[str, object] = {
+                "candidate_id": candidate_id,
+                "candidate_model_hash": bindings.candidate_model_hash,
+                "artifact_manifest_hash": bindings.artifact_manifest_hash,
+                "split_manifest_hash": bindings.split_manifest_hash,
+                "reward_schema_hash": bindings.reward_schema_hash,
+                "policy_version": f"cql:{bindings.candidate_model_hash}",
+                "execution_scope": execution_scope,
+                "domain_label": domain_label,
+                "transport": transport,
+                "purpose": CANDIDATE_EVALUATION_PURPOSE,
+                "issued_utc": _utc_now(),
+            }
+            authorization = CandidateEvaluationAuthorization(
+                **unsigned,  # type: ignore[arg-type]
+                authorization_hash=sha256_bytes(canonical_json_bytes(unsigned)),
+            )
+            authorization_path = self._candidate_evaluation_authorization_path(
+                authorization.authorization_hash
+            )
+            if authorization_path.is_file():
+                existing = self.load_candidate_evaluation_authorization(
+                    authorization.authorization_hash
+                )
+                if existing != authorization:
+                    raise ValueError("content-addressed evaluation authorization collision")
+            else:
+                atomic_write_json(authorization_path, authorization.to_dict())
+            return authorization
+
+    def _candidate_evaluation_authorization_path(self, authorization_hash: str) -> Path:
+        if not is_sha256(authorization_hash):
+            raise ValueError("candidate evaluation authorization hash is invalid")
+        return self.root / "evaluation_authorizations" / f"{authorization_hash}.json"
+
+    def load_candidate_evaluation_authorization(
+        self,
+        authorization_hash: str,
+    ) -> CandidateEvaluationAuthorization:
+        """Load a registry-owned capability in another evaluator process."""
+
+        path = self._candidate_evaluation_authorization_path(authorization_hash)
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(
+            self.root / "evaluation_authorizations"
+        ):
+            raise ValueError("registry-owned candidate evaluation authorization is missing or unsafe")
+        raw = strict_json_object(path.read_bytes(), artifact="candidate evaluation authorization")
+        authorization = CandidateEvaluationAuthorization.from_dict(raw)
+        if authorization.authorization_hash != authorization_hash:
+            raise ValueError("candidate evaluation authorization path and content differ")
+        return authorization
+
+    def candidate_evaluation_model_directory(
+        self,
+        authorization: CandidateEvaluationAuthorization | str,
+        *,
+        execution_scope: str,
+        domain_label: str,
+        transport: str,
+    ) -> Path:
+        """Resolve a candidate through the evaluation capability, never deployment."""
+
+        if isinstance(authorization, str):
+            authorization = self.load_candidate_evaluation_authorization(authorization)
+        if not isinstance(authorization, CandidateEvaluationAuthorization):
+            raise TypeError("candidate evaluation requires a typed or registry-owned authorization")
+        # Reconstructing validates the authorization hash even if a caller used
+        # object.__setattr__ or crossed a serialization boundary.
+        authorization = CandidateEvaluationAuthorization.from_dict(authorization.to_dict())
+        if (
+            execution_scope != authorization.execution_scope
+            or domain_label != authorization.domain_label
+            or transport != authorization.transport
+        ):
+            raise PermissionError("candidate evaluation authorization does not match this run")
+        with self._guard():
+            payload = self._read_unlocked()
+            candidates = payload["candidates"]
+            raw = candidates.get(authorization.candidate_id) if isinstance(candidates, dict) else None
+            if not isinstance(raw, dict):
+                raise KeyError(authorization.candidate_id)
+            if raw.get("status") not in {
+                CandidateStatus.CANDIDATE.value,
+                CandidateStatus.REJECTED.value,
+            } or payload.get("active_id") == authorization.candidate_id:
+                raise PermissionError("evaluation authorization cannot resolve an approved or active model")
+            path, bindings = self._validate_record_artifacts_unlocked(raw)
+            current = {
+                "candidate_model_hash": bindings.candidate_model_hash,
+                "artifact_manifest_hash": bindings.artifact_manifest_hash,
+                "split_manifest_hash": bindings.split_manifest_hash,
+                "reward_schema_hash": bindings.reward_schema_hash,
+            }
+            if any(getattr(authorization, name) != value for name, value in current.items()):
+                raise ValueError("candidate artifacts differ from the evaluation authorization")
+            return path
 
     def model_directory(self, candidate_id: str | None = None, *, require_active: bool = False) -> Path:
         """Resolve and revalidate a registry-contained candidate directory."""

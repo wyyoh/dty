@@ -43,6 +43,11 @@ def test_small_maskable_ppo_train_save_load_and_evaluate(tmp_path: Path) -> None
     )
     assert Path(result.model_path).is_file()
     assert Path(result.metadata_path).is_file()
+    assert len(result.model_sha256) == 64
+    assert len(result.reward_schema_hash) == 64
+    assert len(result.split_manifest_hash) == 64
+    assert len(result.freeze_manifest_hash) == 64
+    assert (model_dir / "model_freeze_manifest.json").is_file()
     probe = make_env(999)
     model, metadata = load_maskable_ppo(model_dir, probe)
     assert metadata["algorithm"] == "MaskablePPO"
@@ -53,6 +58,9 @@ def test_small_maskable_ppo_train_save_load_and_evaluate(tmp_path: Path) -> None
     assert metadata["environment_seeds"] == [321, 322]
     assert metadata["normalization"]["fitted"] is True
     assert metadata["normalization"]["frozen"] is True
+    assert metadata["model_sha256"] == result.model_sha256
+    assert metadata["split_manifest_hash"] == result.split_manifest_hash
+    assert metadata["ood_detector"]["candidate_model_hash"] == result.model_sha256
     assert probe.state_builder.is_fitted and probe.state_builder.is_frozen
     policy_widths = [
         layer.out_features

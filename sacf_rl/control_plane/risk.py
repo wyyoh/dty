@@ -129,6 +129,7 @@ class OODDetector:
         scale: np.ndarray,
         *,
         threshold: float,
+        action_schema_hash: str | None = None,
         state_schema_hash: str,
         state_stats_hash: str,
         split_manifest_hash: str | None = None,
@@ -151,6 +152,7 @@ class OODDetector:
         self.state_schema_hash = state_schema_hash
         self.state_stats_hash = state_stats_hash
         bindings = {
+            "action_schema_hash": action_schema_hash,
             "state_schema_hash": state_schema_hash,
             "state_stats_hash": state_stats_hash,
             "split_manifest_hash": split_manifest_hash,
@@ -170,6 +172,7 @@ class OODDetector:
         self.split_manifest_hash = split_manifest_hash
         self.candidate_model_hash = candidate_model_hash
         self.reward_schema_hash = reward_schema_hash
+        self.action_schema_hash = action_schema_hash
 
     @classmethod
     def fit(
@@ -178,6 +181,7 @@ class OODDetector:
         *,
         state_schema_hash: str,
         state_stats_hash: str,
+        action_schema_hash: str | None = None,
         quantile: float = 0.995,
         split_manifest_hash: str | None = None,
         candidate_model_hash: str | None = None,
@@ -197,6 +201,7 @@ class OODDetector:
             mean,
             scale,
             threshold=threshold,
+            action_schema_hash=action_schema_hash,
             state_schema_hash=state_schema_hash,
             state_stats_hash=state_stats_hash,
             split_manifest_hash=split_manifest_hash,
@@ -225,6 +230,7 @@ class OODDetector:
             "state_stats_hash": self.state_stats_hash,
         }
         optional_bindings = {
+            "action_schema_hash": self.action_schema_hash,
             "split_manifest_hash": self.split_manifest_hash,
             "candidate_model_hash": self.candidate_model_hash,
             "reward_schema_hash": self.reward_schema_hash,
@@ -246,6 +252,7 @@ class OODDetector:
         *,
         state_schema_hash: str,
         state_stats_hash: str,
+        action_schema_hash: str | None = None,
         split_manifest_hash: str | None = None,
         candidate_model_hash: str | None = None,
         reward_schema_hash: str | None = None,
@@ -269,6 +276,9 @@ class OODDetector:
             raw["mean"],
             raw["scale"],
             threshold=float(raw["threshold"]),
+            action_schema_hash=(
+                None if raw.get("action_schema_hash") is None else str(raw["action_schema_hash"])
+            ),
             state_schema_hash=str(raw["state_schema_hash"]),
             state_stats_hash=str(raw["state_stats_hash"]),
             split_manifest_hash=(
@@ -286,6 +296,7 @@ class OODDetector:
         if detector.state_schema_hash != state_schema_hash or detector.state_stats_hash != state_stats_hash:
             raise ValueError("OOD detector state schema or normalization mismatch")
         candidate_bindings = {
+            "action_schema_hash": (detector.action_schema_hash, action_schema_hash),
             "split_manifest_hash": (detector.split_manifest_hash, split_manifest_hash),
             "candidate_model_hash": (detector.candidate_model_hash, candidate_model_hash),
             "reward_schema_hash": (detector.reward_schema_hash, reward_schema_hash),
