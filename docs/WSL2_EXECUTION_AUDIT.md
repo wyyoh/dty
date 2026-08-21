@@ -67,7 +67,7 @@ remediation baseline. The evidence root is:
 | recovery | 2 | 40.62 s | PASS |
 | mixed_mobile | 5 | 55.85 s | PASS |
 
-The 17 segment records contain deterministic directional seeds, both router
+The 18 segment records contain deterministic directional seeds, both router
 egress qdisc attestations, active probes, and verified topology cleanup. The
 root `summary.json` labels the run `capability_validation_only` and records
 `performance_results_created=false`. These checks establish profile
@@ -251,7 +251,7 @@ identity
 |---|---|---|
 | WSL2 preflight and dependency checks | completed at `62ccefa` | Linux-native clone `/root/research/dty` |
 | seeded-netem toolchain | completed | pinned `tc` path and SHA-256 above |
-| seven-profile full-duration capability validation | completed, 7/7 PASS and 17/17 segments | `artifacts/netem_validation/62ccefa/summary.json` |
+| seven-profile full-duration capability validation | completed, 7/7 PASS and 18/18 segments | `artifacts/netem_validation/62ccefa/summary.json` |
 | BC and PPO training/freezing | completed and mechanically validated at `62ccefa` | `artifacts/models/frozen/bc-ppo` |
 | held-out PPO functional evaluation | completed in surrogate only | `artifacts/models/frozen/bc-ppo/evaluation` |
 | final evaluation-code commit | pending | clean Git commit to be recorded by all later runs |

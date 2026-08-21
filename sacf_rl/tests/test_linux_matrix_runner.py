@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ from sacf_rl.experiments.linux_netem_runner import (
     PROJECT_CONFIG_HASH_DOMAIN,
     SECURITY_POLICY_HASH_DOMAIN,
     _append_model_args,
+    _remote_endpoint_command,
     build_parser,
     run,
 )
@@ -22,6 +24,36 @@ from sacf_rl.experiments.matrix_plan import domain_hash
 
 
 CONFIG_ROOT = Path(__file__).resolve().parents[1] / "configs"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX venvs use interpreter symlinks")
+def test_remote_endpoint_command_preserves_venv_symlink_and_is_absolute(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_python = tmp_path / "base" / "python3"
+    base_python.parent.mkdir()
+    base_python.write_text("#!/bin/sh\n", encoding="utf-8")
+    base_python.chmod(0o755)
+    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.symlink_to(base_python)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "sacf_rl.experiments.linux_netem_runner.sys.executable",
+        "venv/bin/python",
+    )
+
+    command = _remote_endpoint_command()
+
+    assert command == [
+        str(venv_python.absolute()),
+        "-m",
+        "sacf_rl.experiments.remote_endpoint",
+    ]
+    assert Path(command[0]).is_symlink()
+    assert Path(command[0]).resolve() == base_python
 
 
 def test_top_level_cli_wires_resume_retry_and_matrix_filters(tmp_path: Path) -> None:

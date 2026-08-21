@@ -83,6 +83,22 @@ _SCENARIO_REFERENCE_FIELDS = (
 )
 
 
+def _remote_endpoint_command() -> list[str]:
+    """Build an absolute endpoint command without dereferencing a venv symlink.
+
+    On POSIX virtual environments, ``sys.executable`` commonly names a symlink
+    whose lexical path selects the virtual environment.  ``Path.resolve()`` (or
+    ``realpath``) would replace it with the base interpreter and silently drop
+    the environment's site-packages.  ``abspath`` removes any dependence on the
+    child process's PATH/current directory while preserving that symlink.
+    """
+
+    if not sys.executable:
+        raise RuntimeError("the active Python interpreter path is unavailable")
+    python = os.path.abspath(sys.executable)
+    return [python, "-m", "sacf_rl.experiments.remote_endpoint"]
+
+
 def _project_config_snapshot(
     project: ProjectConfig,
     *,
@@ -1618,7 +1634,7 @@ def _execute_task(
     start_file = attempt_dir / ".profile-conditioned"
     transfer_ready_file = attempt_dir / ".transfer-ready"
     transfer_start_file = attempt_dir / ".profile-start"
-    endpoint = [str(Path(sys.executable).resolve()), "-m", "sacf_rl.experiments.remote_endpoint"]
+    endpoint = _remote_endpoint_command()
     server_command = [
         *endpoint,
         f"{transport}-server",
@@ -2307,8 +2323,7 @@ def _legacy_run(args: argparse.Namespace, certificate_directory: Path) -> dict[s
     blocks: list[dict[str, object]] = []
     skipped: list[dict[str, object]] = []
     scenario_index: dict[str, dict[str, object]] = {}
-    python = str(Path(sys.executable).resolve())
-    endpoint = [python, "-m", "sacf_rl.experiments.remote_endpoint"]
+    endpoint = _remote_endpoint_command()
     run_index = 0
     with topology:
         initial_comparison_seed = _paired_condition_seed(
