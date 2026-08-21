@@ -751,6 +751,7 @@ def build_parser() -> argparse.ArgumentParser:
     netem.add_argument("--only-method", nargs="+")
     netem.add_argument("--only-size", nargs="+", type=int)
     netem.add_argument("--only-content", nargs="+")
+    netem.add_argument("--only-repetition", nargs="+", type=int)
     netem.add_argument("--ppo-model-dir", type=Path)
     netem.add_argument("--bc-model-path", type=Path)
     netem.add_argument("--candidate-registry-root", type=Path)

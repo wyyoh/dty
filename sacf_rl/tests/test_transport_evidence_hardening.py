@@ -49,6 +49,8 @@ def _tcp_info_bytes(length: int = 232) -> bytes:
         struct.pack_into("=I", raw, 148, 25_000)
     if length >= 168:
         struct.pack_into("=Q", raw, 160, 125_000)
+    if length >= 216:
+        struct.pack_into("=Q", raw, 208, 4_321)
     return bytes(raw)
 
 
@@ -61,6 +63,7 @@ def test_tcp_info_extended_fields_decode_units_and_preserve_missing(
     assert result["srtt_ms"] == 42
     assert result["min_rtt_ms"] == 25
     assert result["bytes_acked"] == 12_345
+    assert result["bytes_retrans"] == 4_321
     assert result["pacing_rate_bps"] == 2_000_000
     assert result["delivery_rate_bps"] == 1_000_000
 
@@ -68,6 +71,7 @@ def test_tcp_info_extended_fields_decode_units_and_preserve_missing(
     result = telemetry_adapters.tcp_info_snapshot(prefix_only)
     assert result["min_rtt_ms"] is None
     assert result["bytes_acked"] is None
+    assert result["bytes_retrans"] is None
     assert result["pacing_rate_bps"] is None
     assert result["delivery_rate_bps"] is None
 
@@ -87,6 +91,7 @@ def test_quic_private_metrics_never_invent_missing_zero(
     result = telemetry_adapters.quic_read_only_snapshot(protocol)
     assert result["aioquic_version"] == "1.3.0"
     assert result["pto_count"] is None
+    assert result["bytes_retrans"] is None
     assert result["delivery_rate_bps"] is None
     assert result["pacing_rate_bps"] is None
 

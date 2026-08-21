@@ -765,6 +765,7 @@ def _partial_client_payload(
         ),
         "candidate_evaluation": bool(getattr(args, "candidate_evaluation", False)),
         "reward_schema_hash": session.policy.reward_schema_hash,
+        "ablation": getattr(session, "ablation_evidence", None) or None,
         "guard_registry_events": session.guard_registry_events,
         "timing": timing,
     }
@@ -839,6 +840,7 @@ def _checkpoint_observer(
                 "candidate_evaluation": bool(
                     getattr(args, "candidate_evaluation", False)
                 ),
+                "ablation": getattr(session, "ablation_evidence", None) or None,
             }
             qlog_payload = None if qlog_logger is None else qlog_logger.to_dict()
             if qlog_payload is not None and not isinstance(qlog_payload, dict):
@@ -871,6 +873,7 @@ def _client_payload(
     transport_runtime: dict[str, object] | None = None,
     checkpoint_persistence_s: float = 0.0,
     checkpoint_enqueue_s: float = 0.0,
+    client_process_cpu_time_s: float | None = None,
 ) -> dict[str, object]:
     if session.policy is None:
         raise RuntimeError("client policy session was not created")
@@ -889,6 +892,8 @@ def _client_payload(
         "checkpoint_persistence_s": checkpoint_persistence_s,
         "checkpoint_enqueue_s": checkpoint_enqueue_s,
         "elapsed_measurement": "wall_elapsed_with_async_checkpoint_enqueue",
+        "client_process_cpu_time_s": client_process_cpu_time_s,
+        "cpu_time_measurement": "process_time_during_transfer",
         "handshake_s": handshake_s,
         "bytes_framed": sender.bytes_framed,
         "blocks": sender.blocks_sent,
@@ -920,6 +925,7 @@ def _client_payload(
         "candidate_evaluation_authorization_hash": candidate_evaluation_authorization_hash,
         "candidate_evaluation": candidate_evaluation_authorization_hash is not None,
         "reward_schema_hash": session.policy.reward_schema_hash,
+        "ablation": getattr(session, "ablation_evidence", None) or None,
         "guard_registry_events": session.guard_registry_events,
         "timing": timing,
     }
@@ -1004,6 +1010,43 @@ def _policy_builder(
         domain_label=str(scenario["domain_label"]),
         registry_transport=registry_transport,
     )
+    from sacf_rl.ablations.runtime import (
+        runtime_from_environment,
+        validate_ablation_invocation_binding,
+    )
+    from sacf_rl.control_plane.actions import ActionCodec
+
+    ablation_runtime = runtime_from_environment(state_builder, ActionCodec())
+    supplied_ablation = {
+        "ablation_spec_hash": getattr(args, "ablation_spec_hash", None),
+        "ablation_variant": getattr(args, "ablation_variant", None),
+        "ablation_reference": getattr(args, "ablation_reference", None),
+        "ablation_invocation_hash": getattr(args, "ablation_invocation_hash", None),
+    }
+    supplied_values = tuple(supplied_ablation.values())
+    ablation_evidence: dict[str, object] | None = None
+    if ablation_runtime is None:
+        if any(value is not None for value in supplied_values):
+            raise PermissionError("ablation CLI binding was supplied without an authorized spec")
+    else:
+        if any(value is None for value in supplied_values):
+            raise PermissionError("deployable ablation requires a complete task-bound CLI binding")
+        task_key = getattr(args, "task_key", None)
+        if not isinstance(task_key, str) or not _SHA256_HEX.fullmatch(task_key):
+            raise PermissionError("deployable ablation requires the frozen task key")
+        ablation_evidence = validate_ablation_invocation_binding(
+            ablation_runtime.spec,
+            task_key=task_key,
+            scenario_reference=scenario,
+            supplied=supplied_ablation,
+        )
+    if ablation_runtime is not None:
+        ablation_runtime.validate_invocation(
+            runtime_method=args.method,
+            cql_loaded=cql is not None,
+            ppo_loaded=ppo is not None,
+            execution_scope=args.execution_scope,
+        )
     trajectory_buffer = TrajectoryBuffer(capacity=max(1, (args.source.stat().st_size + args.superblock_size - 1) // args.superblock_size))
     package_root = Path(__file__).resolve().parents[1]
     guard_event_handler = None
@@ -1052,6 +1095,16 @@ def _policy_builder(
         ood_detector=detector,
         trajectory_buffer=trajectory_buffer,
         guard_event_handler=guard_event_handler,
+        observation_transform=(
+            None if ablation_runtime is None else ablation_runtime.transform_observation
+        ),
+        action_mask_transform=(
+            None if ablation_runtime is None else ablation_runtime.transform_action_mask
+        ),
+        ablation_metadata=(
+            None if ablation_runtime is None else ablation_runtime.metadata
+        ),
+        ablation_evidence=ablation_evidence,
     )
 
 
@@ -1112,6 +1165,7 @@ def tls_client(args: argparse.Namespace) -> int:
                 "client_transfer_start_wall_time_ns": time.time_ns(),
             })
             transfer_started = time.perf_counter()
+            transfer_cpu_started = time.process_time()
             sender = send_file_sync(
                 secure,
                 args.source,
@@ -1127,6 +1181,11 @@ def tls_client(args: argparse.Namespace) -> int:
                 file_id=args.run_id,
             )
             elapsed_s = time.perf_counter() - transfer_started
+            client_process_cpu_time_s = time.process_time() - transfer_cpu_started
+            timing.update({
+                "client_transfer_end_monotonic_ns": time.perf_counter_ns(),
+                "client_transfer_end_wall_time_ns": time.time_ns(),
+            })
             final_metrics = {str(key): value for key, value in tcp_info_snapshot(secure).items()}
         checkpoint_writer.close()
         payload = _client_payload(
@@ -1147,6 +1206,7 @@ def tls_client(args: argparse.Namespace) -> int:
             transport_runtime=runtime,
             checkpoint_persistence_s=checkpoint_writer.persistence_s,
             checkpoint_enqueue_s=checkpoint_writer.enqueue_s,
+            client_process_cpu_time_s=client_process_cpu_time_s,
         )
         _write_result(args.result_json, payload)
         print(json.dumps(payload, sort_keys=True))
@@ -1318,6 +1378,7 @@ async def _quic_client(args: argparse.Namespace) -> dict[str, object]:
                 "client_transfer_start_wall_time_ns": time.time_ns(),
             })
             transfer_started = time.perf_counter()
+            transfer_cpu_started = time.process_time()
             sender = await send_file_async(
                 reader,
                 writer,
@@ -1333,6 +1394,11 @@ async def _quic_client(args: argparse.Namespace) -> dict[str, object]:
                 file_id=args.run_id,
             )
             elapsed_s = time.perf_counter() - transfer_started
+            client_process_cpu_time_s = time.process_time() - transfer_cpu_started
+            timing.update({
+                "client_transfer_end_monotonic_ns": time.perf_counter_ns(),
+                "client_transfer_end_wall_time_ns": time.time_ns(),
+            })
             final_metrics = {
                 str(key): value for key, value in quic_read_only_snapshot(protocol).items()
             }
@@ -1363,6 +1429,7 @@ async def _quic_client(args: argparse.Namespace) -> dict[str, object]:
         transport_runtime=runtime,
         checkpoint_persistence_s=checkpoint_writer.persistence_s,
         checkpoint_enqueue_s=checkpoint_writer.enqueue_s,
+        client_process_cpu_time_s=client_process_cpu_time_s,
     )
 
 
@@ -1427,6 +1494,11 @@ def build_parser() -> argparse.ArgumentParser:
         item.add_argument("--config", type=Path)
         item.add_argument("--method", required=True)
         item.add_argument("--run-id", required=True)
+        item.add_argument("--task-key")
+        item.add_argument("--ablation-spec-hash")
+        item.add_argument("--ablation-variant")
+        item.add_argument("--ablation-reference")
+        item.add_argument("--ablation-invocation-hash")
         item.add_argument("--seed", type=int, required=True)
         item.add_argument("--superblock-size", type=int, required=True)
         item.add_argument("--compressibility", type=float, required=True)

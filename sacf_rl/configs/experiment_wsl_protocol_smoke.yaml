@@ -1,0 +1,34 @@
+schema_version: 1
+run_id: auto
+seed: 20260729
+domain_label: in_domain
+repetitions: 1
+superblock_size: 4194304
+file_sizes_mib: [1]
+data_types: [compressible]
+network_profiles: [stable_good]
+methods: [FCST]
+surrogate: false
+key_mode: secure_random
+scenario_domains:
+  profile_labels:
+    stable_good: in_domain
+  file_size_labels:
+    1: in_domain
+  precedence: extrapolation_over_held_out_over_in_domain
+analysis_only:
+  methods: [Oracle]
+  status: planned_not_executed_protocol_smoke
+artifact_policy:
+  reuse_source_by_scenario: true
+  delete_successful_received: true
+  qlog_reserve_ratio: 2.0
+  structured_bytes_per_block: 65536
+  disk_safety_factor: 1.25
+real_protocols:
+  enabled: true
+  execution_scope: linux_netem
+  methods: [FCST]
+  transports: [tls, quic]
+  file_sizes_mib: [1]
+  data_types: [compressible]

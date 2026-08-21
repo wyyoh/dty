@@ -67,6 +67,7 @@ def tcp_info_snapshot(sock: socket.socket) -> dict[str, int | float | None | str
         "cwnd_bytes": None,
         "bytes_in_flight": None,
         "bytes_acked": None,
+        "bytes_retrans": None,
         "retransmissions": None,
         "rto_ms": None,
         "delivery_rate_bps": None,
@@ -100,6 +101,7 @@ def tcp_info_snapshot(sock: socket.socket) -> dict[str, int | float | None | str
         "cwnd_bytes": values[18] * snd_mss,
         "bytes_in_flight": values[4] * snd_mss,
         "bytes_acked": _optional_uint(raw, 120, 8),
+        "bytes_retrans": _optional_uint(raw, 208, 8),
         "retransmissions": values[23],
         "rto_ms": values[0] / 1000,
         "delivery_rate_bps": _rate_bps(_optional_uint(raw, 160, 8)),
@@ -122,6 +124,7 @@ def quic_read_only_snapshot(protocol: object) -> dict[str, int | float | None | 
             "rttvar_ms": None,
             "cwnd_bytes": None,
             "bytes_in_flight": None,
+            "bytes_retrans": None,
             "pto_count": None,
             "delivery_rate_bps": None,
             "pacing_rate_bps": None,
@@ -164,6 +167,8 @@ def quic_read_only_snapshot(protocol: object) -> dict[str, int | float | None | 
             and in_flight >= 0
             else None
         ),
+        # aioquic 1.3 has no stable cumulative retransmitted-byte counter.
+        "bytes_retrans": None,
         "pto_count": integer("_pto_count"),
         # aioquic 1.3 does not expose stable read-only delivery/pacing rates.
         "delivery_rate_bps": None,

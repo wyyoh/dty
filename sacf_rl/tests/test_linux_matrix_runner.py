@@ -3,9 +3,22 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
 
 from sacf_rl.cli import _linux_netem, build_parser as build_root_parser
-from sacf_rl.experiments.linux_netem_runner import _append_model_args, build_parser, run
+from sacf_rl.common.hashing import sha256_file
+from sacf_rl.experiments.full_run_finalize import finalize_full_run
+from sacf_rl.experiments.linux_netem_runner import (
+    PROJECT_CONFIG_HASH_DOMAIN,
+    SECURITY_POLICY_HASH_DOMAIN,
+    _append_model_args,
+    build_parser,
+    run,
+)
+from sacf_rl.experiments.matrix_plan import domain_hash
 
 
 CONFIG_ROOT = Path(__file__).resolve().parents[1] / "configs"
@@ -24,6 +37,7 @@ def test_top_level_cli_wires_resume_retry_and_matrix_filters(tmp_path: Path) -> 
         "--only-method", "FCST",
         "--only-size", "1",
         "--only-content", "mixed",
+        "--only-repetition", "0",
         "--candidate-evaluation-authorization-hash", "a" * 64,
     ])
     assert args.resume and args.retry_failed
@@ -33,6 +47,7 @@ def test_top_level_cli_wires_resume_retry_and_matrix_filters(tmp_path: Path) -> 
     assert args.only_method == ["FCST"]
     assert args.only_size == [1]
     assert args.only_content == ["mixed"]
+    assert args.only_repetition == [0]
     assert args.candidate_evaluation_authorization_hash == "a" * 64
 
 
@@ -102,6 +117,22 @@ def test_wsl_full_dry_run_emits_exact_unexecuted_plan(tmp_path: Path) -> None:
     assert storage["required_free_bytes"] > storage["new_source_bytes"]
     assert not (output / "per_transfer.csv").exists()
     assert not (output / "per_block.csv").exists()
+    snapshot = json.loads(
+        (output / "project_config_snapshot.json").read_text(encoding="utf-8")
+    )
+    assert snapshot["project_config_hash"]
+    assert snapshot["security_policy_hash"]
+    assert snapshot["secret_material_included"] is False
+    assert plan["project_config_hash"] == snapshot["project_config_hash"]
+    assert plan["security_policy_hash"] == snapshot["security_policy_hash"]
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["planning_only"] is True
+    assert manifest["files"]["full_matrix_plan.json"]["sha256"] == sha256_file(
+        output / "full_matrix_plan.json"
+    )
+    assert manifest["files"]["project_config_snapshot.json"]["sha256"] == sha256_file(
+        output / "project_config_snapshot.json"
+    )
 
 
 def test_wsl_full_selectors_keep_full_identity_and_oracle_scenarios(tmp_path: Path) -> None:
@@ -143,3 +174,175 @@ def test_wsl_full_selectors_keep_full_identity_and_oracle_scenarios(tmp_path: Pa
     assert scope["selected_analysis_only_count"] == 16
     oracle = json.loads((output / "analysis_only_oracle_plan.json").read_text(encoding="utf-8"))
     assert len(oracle) == 16
+
+
+def test_applied_runner_registers_effective_project_config_and_resume_rejects_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sacf_rl.experiments import linux_netem_runner
+
+    project_raw = yaml.safe_load(
+        (CONFIG_ROOT / "default.yaml").read_text(encoding="utf-8")
+    )
+    project_raw["security_policy"]["name"] = "fixture-effective-policy"
+    project_path = tmp_path / "project.yaml"
+    project_path.write_text(
+        yaml.safe_dump(project_raw, allow_unicode=True, sort_keys=True),
+        encoding="utf-8",
+    )
+
+    class FixtureTopology:
+        def __init__(self, prefix: str, *, apply: bool = False) -> None:
+            self.prefix = prefix
+            self.apply = apply
+            self.capability = SimpleNamespace(supported=True, reason="fixture")
+            self.client = f"{prefix}-client"
+            self.router = f"{prefix}-router"
+            self.server = f"{prefix}-server"
+            self.client_ip = "10.203.1.2"
+            self.server_ip = "10.203.2.2"
+            self.offload_evidence = {"fixture": True}
+            self.cleanup_evidence = {"status": "complete", "fixture": True}
+
+        def __enter__(self) -> "FixtureTopology":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def printable_plan(self, _conditions: object) -> str:
+            return "fixture topology plan"
+
+        def apply_conditions(self, _conditions: object, *, random_seed: int) -> None:
+            assert random_seed > 0
+
+        def validation(self) -> dict[str, object]:
+            return {"ping": "fixture ping\n", "qdisc": "fixture qdisc\n"}
+
+        def execute(
+            self,
+            _namespace: str,
+            _command: object,
+            *,
+            timeout: int,
+        ) -> SimpleNamespace:
+            assert timeout == 30
+            return SimpleNamespace(stdout="fixture evidence\n")
+
+    monkeypatch.setattr(linux_netem_runner, "LinuxNetemTopology", FixtureTopology)
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "git_state",
+        lambda _root: {
+            "commit": "c" * 40,
+            "branch": "fixture",
+            "dirty": False,
+            "porcelain": [],
+        },
+    )
+    fixture_environment = linux_netem_runner.environment_metadata()
+    fixture_environment["platform_class"] = "native_linux"
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "environment_metadata",
+        lambda: dict(fixture_environment),
+    )
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "generate_localhost_certificate",
+        lambda _directory: SimpleNamespace(),
+    )
+
+    def fail_without_network(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("fixture intentionally avoids a network transfer")
+
+    monkeypatch.setattr(linux_netem_runner, "_execute_task", fail_without_network)
+    output = tmp_path / "applied"
+    common = [
+        "--config", str(CONFIG_ROOT / "experiment_wsl_smoke.yaml"),
+        "--project-config", str(project_path),
+        "--output", str(output),
+        "--apply",
+        "--only-profile", "stable_good",
+        "--only-transport", "tls",
+        "--only-method", "FCST",
+        "--only-size", "1",
+        "--only-content", "mixed",
+        "--bootstrap-replicates", "10",
+    ]
+    dry_run_arguments = [value for value in common if value != "--apply"]
+    dry_result = run(build_parser().parse_args(dry_run_arguments))
+    assert dry_result["status"] == "dry_run"
+    dry_manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert dry_manifest["planning_only"] is True
+
+    result = run(build_parser().parse_args([*common, "--resume"]))
+    assert result["status"] == "complete"
+
+    snapshot_path = output / "project_config_snapshot.json"
+    frozen_snapshot_bytes = snapshot_path.read_bytes()
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    normalized = snapshot["project_config"]
+    security_policy = normalized["security_policy"]
+    assert snapshot["project_config_hash_domain"] == PROJECT_CONFIG_HASH_DOMAIN
+    assert snapshot["project_config_hash"] == domain_hash(
+        PROJECT_CONFIG_HASH_DOMAIN,
+        normalized,
+    )
+    assert snapshot["security_policy_hash_domain"] == SECURITY_POLICY_HASH_DOMAIN
+    assert snapshot["security_policy_hash"] == domain_hash(
+        SECURITY_POLICY_HASH_DOMAIN,
+        security_policy,
+    )
+    assert snapshot["secret_material_included"] is False
+    serialized = json.dumps(snapshot, sort_keys=True)
+    assert "file_key" not in serialized
+    assert "key_material" not in serialized
+
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["planning_only"] is False
+    assert manifest["execution_scope"] == "linux_three_namespace_netem"
+    assert manifest["network_execution"] == "linux_netns_veth_tc_netem"
+    assert manifest["measurement_class"] == "controlled_emulation"
+    assert manifest["platform_class"] == "native_linux"
+    assert manifest["result_class"] == "native_linux_netns_netem_real_protocol"
+    binding = manifest["files"]["project_config_snapshot.json"]
+    assert binding["sha256"] == sha256_file(snapshot_path)
+    assert manifest["project_config_hash"] == snapshot["project_config_hash"]
+    assert manifest["security_policy_hash"] == snapshot["security_policy_hash"]
+
+    finalization = finalize_full_run(output)
+    assert finalization["finalization_status"] == "artifact_finalization_complete"
+    assert finalization["experiment_task_coverage_status"] == (
+        "all_selected_tasks_attempted"
+    )
+    assert finalization["succeeded_task_count"] == 0
+    assert finalization["failed_task_count"] == 1
+    assert finalization["security_policy_hash"] == snapshot["security_policy_hash"]
+    assert finalization["security_policy_hash_source"] == (
+        "project_config_snapshot.json"
+    )
+    assert finalization["missing_security_policy_hash"] is False
+
+    tampered_snapshot = dict(snapshot)
+    tampered_snapshot["source"] = {
+        **snapshot["source"],
+        "file_name": "tampered-but-semantically-ignored.yaml",
+    }
+    snapshot_path.write_text(
+        json.dumps(tampered_snapshot, ensure_ascii=False, indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="registered project config snapshot"):
+        run(build_parser().parse_args([*common, "--resume"]))
+    snapshot_path.write_bytes(frozen_snapshot_bytes)
+
+    project_raw["security_policy"]["name"] = "changed-policy"
+    project_path.write_text(
+        yaml.safe_dump(project_raw, allow_unicode=True, sort_keys=True),
+        encoding="utf-8",
+    )
+    resumed = build_parser().parse_args([*common, "--resume"])
+    with pytest.raises(RuntimeError, match="plan hash differs|project configuration differs"):
+        run(resumed)

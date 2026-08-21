@@ -254,6 +254,7 @@ def select_plan_tasks(
     only_methods: set[str] | None = None,
     only_sizes: set[int] | None = None,
     only_contents: set[str] | None = None,
+    only_repetitions: set[int] | None = None,
     start_index: int = 0,
 ) -> list[dict[str, object]]:
     """Filter without renumbering or changing stable task identities."""
@@ -274,6 +275,8 @@ def select_plan_tasks(
         if only_sizes is not None and int(task["file_size_mib"]) not in only_sizes:
             continue
         if only_contents is not None and str(task["data_type"]) not in only_contents:
+            continue
+        if only_repetitions is not None and int(task["repetition"]) not in only_repetitions:
             continue
         selected.append(task)
     return selected

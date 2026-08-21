@@ -23,6 +23,18 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 import yaml
 
+from sacf_rl.ablations.runtime import (
+    ABLATION_INVOCATION_HASH_DOMAIN,
+    DEPLOYABLE_ABLATION_ENV,
+    ablation_invocation_hash,
+)
+from sacf_rl.ablations.spec import AblationSpec, write_spec
+from sacf_rl.common.config import (
+    ProjectConfig,
+    default_config_path,
+    load_project_config,
+    validate_project_config,
+)
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.common.optional_dependencies import require_optional
 from sacf_rl.control_plane.actions import ActionCodec
@@ -42,11 +54,14 @@ from sacf_rl.experiments.matrix_artifacts import (
     hash_path,
 )
 from sacf_rl.experiments.matrix_plan import (
+    ANALYSIS_HASH_DOMAIN,
+    PLAN_HASH_DOMAIN,
     ConditionSpec,
     build_matrix_plan,
     canonical_json_bytes,
     domain_hash,
     select_plan_tasks,
+    stable_task_key,
 )
 from sacf_rl.experiments.matrix_statistics import write_matrix_statistics
 from sacf_rl.experiments.netem import LinuxNetemTopology
@@ -55,6 +70,8 @@ from sacf_rl.rl.network import NetworkProfile, load_network_profiles
 
 NETEM_SCHEDULE_HASH_DOMAIN = "sacf-linux-netem-schedule-v1"
 CONDITION_HASH_DOMAIN = "sacf-real-protocol-condition-v1"
+PROJECT_CONFIG_HASH_DOMAIN = "sacf-project-config-snapshot-v1"
+SECURITY_POLICY_HASH_DOMAIN = "sacf-security-policy-v1"
 _SCENARIO_REFERENCE_FIELDS = (
     "scenario_id",
     "condition_hash",
@@ -64,6 +81,181 @@ _SCENARIO_REFERENCE_FIELDS = (
     "domain_label",
     "comparison_seed",
 )
+
+
+def _project_config_snapshot(
+    project: ProjectConfig,
+    *,
+    source_path: Path,
+    explicit: bool,
+) -> dict[str, object]:
+    """Return a normalized, secret-free binding of the effective config."""
+
+    normalized = json.loads(canonical_json_bytes(project.to_dict()).decode("utf-8"))
+    security_policy = normalized["security_policy"]
+    snapshot: dict[str, object] = {
+        "schema_version": 1,
+        "normalization": "validated ProjectConfig.to_dict",
+        "project_config": normalized,
+        "project_config_hash_domain": PROJECT_CONFIG_HASH_DOMAIN,
+        "project_config_hash": domain_hash(PROJECT_CONFIG_HASH_DOMAIN, normalized),
+        "security_policy_hash_domain": SECURITY_POLICY_HASH_DOMAIN,
+        "security_policy_hash": domain_hash(
+            SECURITY_POLICY_HASH_DOMAIN,
+            security_policy,
+        ),
+        "source": {
+            "kind": "explicit" if explicit else "packaged_default",
+            "file_name": source_path.name,
+            "file_sha256": sha256_file(source_path),
+        },
+        "secret_material_included": False,
+    }
+    _validate_project_config_snapshot(snapshot)
+    return snapshot
+
+
+def _validate_project_config_snapshot(
+    snapshot: Mapping[str, object],
+) -> dict[str, object]:
+    """Validate the normalized hashes without consulting mutable source files."""
+
+    if snapshot.get("schema_version") != 1:
+        raise RuntimeError("unsupported project config snapshot schema")
+    normalized = snapshot.get("project_config")
+    if not isinstance(normalized, dict):
+        raise RuntimeError("project config snapshot omits normalized project_config")
+    canonical = json.loads(
+        canonical_json_bytes(validate_project_config(normalized).to_dict()).decode("utf-8")
+    )
+    if canonical != normalized:
+        raise RuntimeError("project config snapshot is not canonically normalized")
+    if snapshot.get("secret_material_included") is not False:
+        raise RuntimeError("project config snapshot may contain secret material")
+    expected_config_hash = domain_hash(PROJECT_CONFIG_HASH_DOMAIN, normalized)
+    if (
+        snapshot.get("project_config_hash_domain") != PROJECT_CONFIG_HASH_DOMAIN
+        or snapshot.get("project_config_hash") != expected_config_hash
+    ):
+        raise RuntimeError("project config snapshot hash mismatch")
+    security_policy = normalized.get("security_policy")
+    if not isinstance(security_policy, dict):
+        raise RuntimeError("project config snapshot omits security_policy")
+    expected_policy_hash = domain_hash(
+        SECURITY_POLICY_HASH_DOMAIN,
+        security_policy,
+    )
+    if (
+        snapshot.get("security_policy_hash_domain") != SECURITY_POLICY_HASH_DOMAIN
+        or snapshot.get("security_policy_hash") != expected_policy_hash
+    ):
+        raise RuntimeError("project config security policy hash mismatch")
+    return dict(snapshot)
+
+
+def _bind_project_snapshot_to_plan(
+    plan: Mapping[str, object],
+    snapshot: Mapping[str, object],
+) -> dict[str, object]:
+    """Make the effective project/security policy part of the frozen plan hash."""
+
+    project_hash = snapshot["project_config_hash"]
+    security_hash = snapshot["security_policy_hash"]
+    payload = dict(plan)
+    payload.pop("plan_hash", None)
+    tasks: list[dict[str, object]] = []
+    for raw in plan.get("tasks", []):  # type: ignore[union-attr]
+        task = dict(raw)
+        task.update({
+            "project_config_hash": project_hash,
+            "security_policy_hash": security_hash,
+        })
+        task["task_key"] = stable_task_key({
+            "git_commit": task["git_commit"],
+            "config_hash": task["config_hash"],
+            "project_config_hash": project_hash,
+            "security_policy_hash": security_hash,
+            "scenario_id": task["scenario_id"],
+            "condition_hash": task["condition_hash"],
+            "method": task["method"],
+            "model_binding_hash": task["model_binding_hash"],
+            "action_schema_hash": task["action_schema_hash"],
+            "state_schema_hash": task["state_schema_hash"],
+            "state_stats_hash": task["state_stats_hash"],
+            "candidate_evaluation_authorization_hash": task.get(
+                "candidate_evaluation_authorization_hash"
+            ),
+        })
+        tasks.append(task)
+    analysis_only: list[dict[str, object]] = []
+    for raw in plan.get("analysis_only", []):  # type: ignore[union-attr]
+        row = dict(raw)
+        row.update({
+            "project_config_hash": project_hash,
+            "security_policy_hash": security_hash,
+        })
+        row["analysis_id"] = domain_hash(
+            ANALYSIS_HASH_DOMAIN,
+            {
+                "git_commit": plan["git_commit"],
+                "config_hash": plan["config_hash"],
+                "project_config_hash": project_hash,
+                "security_policy_hash": security_hash,
+                "scenario_id": row["scenario_id"],
+                "condition_hash": row["condition_hash"],
+                "method": "Oracle",
+                "execution": "analysis_only",
+                "action_schema_hash": plan["action_schema_hash"],
+                "state_schema_hash": plan["state_schema_hash"],
+                "state_stats_hash": plan["state_stats_hash"],
+            },
+        )
+        analysis_only.append(row)
+    payload["tasks"] = tasks
+    payload["analysis_only"] = analysis_only
+    payload.update({
+        "project_config_hash_domain": PROJECT_CONFIG_HASH_DOMAIN,
+        "project_config_hash": project_hash,
+        "security_policy_hash_domain": SECURITY_POLICY_HASH_DOMAIN,
+        "security_policy_hash": security_hash,
+    })
+    payload["plan_hash"] = domain_hash(PLAN_HASH_DOMAIN, payload)
+    return payload
+
+
+def _validate_registered_project_snapshot(
+    output: Path,
+    snapshot_path: Path,
+    snapshot: Mapping[str, object],
+) -> None:
+    """Require an applied run's root manifest to retain the frozen snapshot."""
+
+    manifest_path = output / "manifest.json"
+    if not manifest_path.is_file():
+        return
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError("resume run manifest is invalid") from exc
+    if not isinstance(manifest, dict) or manifest.get("schema_version") != 1:
+        raise RuntimeError("resume run manifest schema is invalid")
+    files = manifest.get("files")
+    binding = (
+        files.get("project_config_snapshot.json")
+        if isinstance(files, dict)
+        else None
+    )
+    if not isinstance(binding, dict):
+        raise RuntimeError("run manifest omits project_config_snapshot.json")
+    if (
+        binding.get("bytes") != snapshot_path.stat().st_size
+        or binding.get("sha256") != sha256_file(snapshot_path)
+        or manifest.get("project_config_hash")
+        != snapshot.get("project_config_hash")
+        or manifest.get("security_policy_hash")
+        != snapshot.get("security_policy_hash")
+    ):
+        raise RuntimeError("registered project config snapshot binding changed")
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -620,6 +812,11 @@ def _flatten_blocks(
             "fallback_used": decision["fallback_used"],
             "fallback_reasons": json.dumps(decision["fallback_reasons"], separators=(",", ":")),
             "action_mask_hash": decision.get("action_mask_hash"),
+            "base_action_mask_hash": decision.get("base_action_mask_hash"),
+            "effective_action_mask_hash": decision.get("effective_action_mask_hash"),
+            "ablation_spec_hash": decision.get("ablation_spec_hash"),
+            "ablation_variant": decision.get("ablation_variant"),
+            "ablation_reference": decision.get("ablation_reference"),
             "action_mask": json.dumps(
                 transition.get("action_mask", []), separators=(",", ":")
             ),
@@ -847,6 +1044,39 @@ def _config_extensions(path: Path) -> dict[str, object]:
     if not isinstance(raw, dict):
         raise ValueError("experiment configuration must be a mapping")
     return raw
+
+
+def _deployable_ablation_from_config(
+    raw_config: Mapping[str, object],
+) -> AblationSpec | None:
+    """Use only the canonical spec frozen inside the experiment config."""
+
+    raw = raw_config.get("ablation_binding")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("ablation_binding must be a canonical AblationSpec mapping")
+    spec = AblationSpec.from_dict(raw)
+    if spec.execution_class != "linux_real_deployable" or spec.safety_mask_mode != "hard":
+        raise PermissionError("test-only ablations cannot enter the Linux real runner")
+    return spec
+
+
+def _endpoint_environments(
+    ablation_spec_path: Path | None,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Clear ambient ablation state; authorize only the explicit client spec."""
+
+    base = dict(os.environ)
+    base.pop(DEPLOYABLE_ABLATION_ENV, None)
+    server = dict(base)
+    client = dict(base)
+    if ablation_spec_path is not None:
+        resolved = ablation_spec_path.resolve()
+        if not resolved.is_file():
+            raise FileNotFoundError(resolved)
+        client[DEPLOYABLE_ABLATION_ENV] = str(resolved)
+    return server, client
 
 
 def _scenario_domain_label(
@@ -1250,6 +1480,7 @@ def _execute_task(
     source_hash: str,
     certificates: Any,
     platform_metadata: Mapping[str, object],
+    ablation_spec: AblationSpec | None,
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     """Execute one immutable attempt and return normalized evidence rows."""
 
@@ -1257,6 +1488,10 @@ def _execute_task(
     transport = str(task["transport"])
     profile_name = str(task["network_profile"])
     scenario_reference = _scenario_reference(scenario)
+    if ablation_spec is not None and ablation_spec.runtime_method != method:
+        raise ValueError(
+            f"{ablation_spec.variant} requires {ablation_spec.runtime_method}, received {method}"
+        )
     run_id = (
         f"n{int(task['global_index']):07d}-{transport}-{method.lower()}-"
         f"{str(task['task_key'])[:8]}-a{attempt_number:04d}"
@@ -1339,6 +1574,27 @@ def _execute_task(
         }, [])
 
     _write_json_atomic(attempt_dir / "scenario.json", scenario)
+    ablation_spec_path: Path | None = None
+    expected_ablation: dict[str, object] | None = None
+    if ablation_spec is not None:
+        ablation_spec_path = attempt_dir / "ablation_spec.json"
+        write_spec(ablation_spec_path, ablation_spec)
+        invocation_hash = ablation_invocation_hash(
+            ablation_spec,
+            task_key=str(task["task_key"]),
+            scenario_reference=scenario_reference,
+        )
+        expected_ablation = {
+            "ablation_spec_hash": ablation_spec.canonical_hash,
+            "ablation_variant": ablation_spec.variant,
+            "ablation_reference": ablation_spec.reference,
+            "ablation_invocation_hash_domain": ABLATION_INVOCATION_HASH_DOMAIN,
+            "ablation_invocation_hash": invocation_hash,
+            "task_key": task["task_key"],
+            "scenario_id": scenario_reference["scenario_id"],
+            "condition_hash": scenario_reference["condition_hash"],
+        }
+        metadata.update(expected_ablation)
     intended_commands = []
     for index, segment in enumerate(profile.segments):
         seed = _segment_netem_seed(int(task["comparison_seed"]), index)
@@ -1385,6 +1641,7 @@ def _execute_task(
         "--trajectory-jsonl", str(attempt_dir / "transitions.jsonl"),
         "--method", method,
         "--run-id", run_id,
+        "--task-key", str(task["task_key"]),
         "--seed", str(task["comparison_seed"]),
         "--superblock-size", str(load_experiment_config(args.config).superblock_size),
         "--compressibility", str(CONTENT_PARAMETERS[str(task["data_type"])][0]),
@@ -1399,6 +1656,13 @@ def _execute_task(
     ]
     _append_scenario_args(server_command, scenario)
     _append_scenario_args(client_command, scenario)
+    if expected_ablation is not None:
+        client_command.extend([
+            "--ablation-spec-hash", str(expected_ablation["ablation_spec_hash"]),
+            "--ablation-variant", str(expected_ablation["ablation_variant"]),
+            "--ablation-reference", str(expected_ablation["ablation_reference"]),
+            "--ablation-invocation-hash", str(expected_ablation["ablation_invocation_hash"]),
+        ])
     if args.project_config is not None:
         project_config = str(args.project_config.resolve())
         server_command.extend(["--config", project_config])
@@ -1422,6 +1686,7 @@ def _execute_task(
     client_log = None
     key_descriptor: int | None = None
     error: str | None = None
+    server_environment, client_environment = _endpoint_environments(ablation_spec_path)
     try:
         key_descriptor = _create_key_memfd(key_material.key, run_id)
         server_launch = [*server_command, "--key-fd", str(key_descriptor)]
@@ -1435,6 +1700,7 @@ def _execute_task(
             text=True,
             start_new_session=True,
             pass_fds=(key_descriptor,),
+            env=server_environment,
         )
         _wait_for_server_ready(server_ready_file, server, args.timeout_s)
         scheduler.start()
@@ -1445,6 +1711,7 @@ def _execute_task(
             text=True,
             start_new_session=True,
             pass_fds=(key_descriptor,),
+            env=client_environment,
         )
         os.close(key_descriptor)
         key_descriptor = None
@@ -1517,6 +1784,8 @@ def _execute_task(
         return failed(f"invalid endpoint result: {type(exc).__name__}: {exc}")
     if payload.get("scenario") != scenario_reference or server_payload.get("scenario") != scenario_reference:
         return failed("client/server scenario evidence differs from the planned condition")
+    if payload.get("ablation") != expected_ablation:
+        return failed("client ablation evidence differs from the task-bound canonical spec")
     client_transfer_result = payload.get("result")
     server_transfer_result = server_payload.get("result")
     client_security = payload.get("security_evidence")
@@ -1599,6 +1868,17 @@ def _execute_task(
     exposure_evidence = _profile_exposure_evidence(profile, scheduler.events, block_rows)
     executed = [int(decision["executed_action_id"]) for decision in decisions]
     inference = [float(decision["inference_ms"]) for decision in decisions]
+    action_mask_trace = [
+        {
+            "block_id": decision.get("block_id"),
+            "base_action_mask_hash": decision.get("base_action_mask_hash"),
+            "effective_action_mask_hash": decision.get("effective_action_mask_hash"),
+        }
+        for decision in decisions
+    ]
+    action_mask_trace_bytes = json.dumps(
+        action_mask_trace, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     final_metrics = payload.get("final_transport_metrics", {})
     if not isinstance(final_metrics, dict):
         final_metrics = {}
@@ -1646,6 +1926,48 @@ def _execute_task(
         "policy_version": payload.get("policy_version"),
         "candidate_model_hash": payload.get("candidate_model_hash"),
         "reward_schema_hash": payload.get("reward_schema_hash"),
+        "ablation_spec_hash": (
+            payload.get("ablation", {}).get("ablation_spec_hash")
+            if isinstance(payload.get("ablation"), dict)
+            else None
+        ),
+        "ablation_variant": (
+            payload.get("ablation", {}).get("ablation_variant")
+            if isinstance(payload.get("ablation"), dict)
+            else None
+        ),
+        "ablation_reference": (
+            payload.get("ablation", {}).get("ablation_reference")
+            if isinstance(payload.get("ablation"), dict)
+            else None
+        ),
+        "ablation_invocation_hash": (
+            payload.get("ablation", {}).get("ablation_invocation_hash")
+            if isinstance(payload.get("ablation"), dict)
+            else None
+        ),
+        "ablation_invocation_hash_domain": (
+            payload.get("ablation", {}).get("ablation_invocation_hash_domain")
+            if isinstance(payload.get("ablation"), dict)
+            else None
+        ),
+        "base_action_mask_hashes": json.dumps(
+            sorted({
+                str(decision.get("base_action_mask_hash"))
+                for decision in decisions
+                if decision.get("base_action_mask_hash") is not None
+            }),
+            separators=(",", ":"),
+        ),
+        "effective_action_mask_hashes": json.dumps(
+            sorted({
+                str(decision.get("effective_action_mask_hash"))
+                for decision in decisions
+                if decision.get("effective_action_mask_hash") is not None
+            }),
+            separators=(",", ":"),
+        ),
+        "action_mask_trace_hash": hashlib.sha256(action_mask_trace_bytes).hexdigest(),
         "guard_registry_events": json.dumps(payload.get("guard_registry_events", []), sort_keys=True, separators=(",", ":")),
         "timing": json.dumps(timing, sort_keys=True, separators=(",", ":")),
         "client_security_evidence": json.dumps(client_security, sort_keys=True, separators=(",", ":")),
@@ -1681,6 +2003,7 @@ def _failure_from_exception(
     attempt_number: int,
     exc: BaseException,
     platform_metadata: Mapping[str, object],
+    ablation_spec: AblationSpec | None = None,
 ) -> dict[str, object]:
     error = f"{type(exc).__name__}: {exc}"
     timed_out = isinstance(exc, TimeoutError) or "timeout" in error.lower()
@@ -1693,8 +2016,18 @@ def _failure_from_exception(
         else "unsupported_platform_netns_attempt"
     )
     method = str(task["method"])
+    ablation_binding = (
+        {}
+        if ablation_spec is None
+        else {
+            "ablation_spec_hash": ablation_spec.canonical_hash,
+            "ablation_variant": ablation_spec.variant,
+            "ablation_reference": ablation_spec.reference,
+        }
+    )
     return {
         **task,
+        **ablation_binding,
         "method_order": json.dumps(task["method_order"], separators=(",", ":")),
         "transfer_id": (
             f"n{int(task['global_index']):07d}-{task['transport']}-{str(task['method']).lower()}-"
@@ -1747,6 +2080,7 @@ def _rebuild_from_attempts(
     journal: AttemptJournal,
     *,
     plan: dict[str, object],
+    result_class: str,
     expected_tasks: int,
     analysis_only_count: int,
     skipped: list[dict[str, object]],
@@ -1880,6 +2214,11 @@ def _rebuild_from_attempts(
     journal.register_files(
         core,
         plan_hash=plan["plan_hash"],
+        planning_only=False,
+        execution_scope="linux_three_namespace_netem",
+        network_execution="linux_netns_veth_tc_netem",
+        measurement_class="controlled_emulation",
+        result_class=result_class,
         planned_deployable_transfers=plan["deployable_transfer_count"],
         planned_analysis_only=plan["analysis_only_count"],
         selected_deployable_transfers=expected_tasks,
@@ -2471,9 +2810,26 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
     config_path = Path(args.config).resolve()
     config = load_experiment_config(config_path)
     raw_config = _config_extensions(config_path)
+    ablation_spec = _deployable_ablation_from_config(raw_config)
+    project_config_argument = _arg(args, "project_config")
+    project_config_path = (
+        default_config_path().resolve()
+        if project_config_argument is None
+        else Path(project_config_argument).resolve()
+    )
+    project = load_project_config(project_config_path)
+    project_snapshot = _project_config_snapshot(
+        project,
+        source_path=project_config_path,
+        explicit=project_config_argument is not None,
+    )
     real = config.real_protocols
     if not real.enabled:
         raise ValueError("experiment config has real_protocols.enabled=false")
+    if ablation_spec is not None and tuple(real.methods) != (ablation_spec.runtime_method,):
+        raise ValueError(
+            "an ablation-bound experiment must contain exactly its canonical runtime method"
+        )
     if _arg(args, "retry_failed", False) and not _arg(args, "resume", False):
         raise ValueError("--retry-failed requires --resume")
     if float(args.timeout_s) <= 0:
@@ -2510,12 +2866,18 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
     only_methods = None if not _arg(args, "only_method") else set(args.only_method)
     only_sizes = None if not _arg(args, "only_size") else {int(value) for value in args.only_size}
     only_contents = None if not _arg(args, "only_content") else set(args.only_content)
+    only_repetitions = (
+        None
+        if not _arg(args, "only_repetition")
+        else {int(value) for value in args.only_repetition}
+    )
     for supplied, allowed, label in (
         (only_profiles, set(selected_profiles), "profile"),
         (only_transports, set(real.transports), "transport"),
         (only_methods, set(real.methods), "method"),
         (only_sizes, set(real.file_sizes_mib), "size"),
         (only_contents, set(real.data_types), "content"),
+        (only_repetitions, set(range(config.repetitions)), "repetition"),
     ):
         if supplied is not None and not supplied <= allowed:
             raise ValueError(f"--only-{label} contains values outside the configured matrix: {sorted(supplied - allowed)}")
@@ -2651,6 +3013,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             for method in real.methods
         },
     )
+    plan = _bind_project_snapshot_to_plan(plan, project_snapshot)
     selected_tasks = select_plan_tasks(
         plan["tasks"],  # type: ignore[arg-type]
         only_profiles=only_profiles,
@@ -2658,6 +3021,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         only_methods=only_methods,
         only_sizes=only_sizes,
         only_contents=only_contents,
+        only_repetitions=only_repetitions,
         start_index=int(_arg(args, "start_index", 0)),
     )
     if not selected_tasks:
@@ -2708,6 +3072,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         "only_method": sorted(only_methods or []),
         "only_size": sorted(only_sizes or []),
         "only_content": sorted(only_contents or []),
+        "only_repetition": sorted(only_repetitions or []),
         "candidate_evaluation_authorization_hash": candidate_evaluation_authorization_hash,
     }
 
@@ -2731,13 +3096,47 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             existing_environment = json.loads(existing_environment_path.read_text(encoding="utf-8"))
             if existing_environment.get("environment_binding_hash") != run_environment["environment_binding_hash"]:
                 raise RuntimeError("resume environment differs from the frozen dependency/platform binding")
+            project_snapshot_path = output / "project_config_snapshot.json"
+            if not project_snapshot_path.is_file():
+                raise RuntimeError("resume output is missing project_config_snapshot.json")
+            existing_project_snapshot_raw = json.loads(
+                project_snapshot_path.read_text(encoding="utf-8")
+            )
+            if not isinstance(existing_project_snapshot_raw, dict):
+                raise RuntimeError("resume project config snapshot root is not an object")
+            existing_project_snapshot = _validate_project_config_snapshot(
+                existing_project_snapshot_raw
+            )
+            _validate_registered_project_snapshot(
+                output,
+                project_snapshot_path,
+                existing_project_snapshot,
+            )
+            if (
+                existing_project_snapshot.get("project_config_hash")
+                != project_snapshot["project_config_hash"]
+                or existing_project_snapshot.get("security_policy_hash")
+                != project_snapshot["security_policy_hash"]
+                or existing_project_snapshot.get("project_config")
+                != project_snapshot["project_config"]
+            ):
+                raise RuntimeError(
+                    "resume project configuration differs from the frozen effective "
+                    "ProjectConfig"
+                )
         else:
             atomic_write_json(existing_plan_path, plan)
             atomic_write_json(output / "environment.json", run_environment)
             atomic_write_json(output / "git_state.json", repository)
+            atomic_write_json(
+                output / "project_config_snapshot.json",
+                project_snapshot,
+            )
             atomic_write_json(output / "model_freeze_manifest.json", {
                 "git_commit": repository["commit"],
                 "config_hash": config_hash,
+                "project_config_hash": project_snapshot["project_config_hash"],
+                "security_policy_hash": project_snapshot["security_policy_hash"],
                 "action_schema_hash": ActionCodec().schema_hash,
                 "model_bindings": model_details,
             })
@@ -2785,6 +3184,11 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         resolved["execution_scope"] = "linux_three_namespace_netem"
         resolved["apply_requested"] = args.apply
         resolved["plan_hash"] = plan["plan_hash"]
+        resolved["project_config_snapshot"] = "project_config_snapshot.json"
+        resolved["project_config_hash"] = project_snapshot["project_config_hash"]
+        resolved["security_policy_hash"] = project_snapshot["security_policy_hash"]
+        if ablation_spec is not None:
+            resolved["ablation_binding"] = ablation_spec.to_dict()
         atomic_write_json(output / "resolved_config.json", resolved)
         atomic_write_text(
             output / "resolved_config.yaml",
@@ -2819,6 +3223,47 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             timeout_s=float(args.timeout_s),
         )
         atomic_write_json(output / "storage_plan.json", dry_estimate)
+        journal = AttemptJournal(output)
+        applied_result_class = (
+            "wsl2_netns_netem_real_protocol"
+            if run_environment["platform_class"] == "WSL2"
+            else "native_linux_netns_netem_real_protocol"
+            if run_environment["platform_class"] == "native_linux"
+            else "unsupported_platform_netns_attempt"
+        )
+        manifest_execution_identity: dict[str, object] = {
+            "planning_only": not bool(args.apply),
+        }
+        if args.apply:
+            manifest_execution_identity.update({
+                "execution_scope": "linux_three_namespace_netem",
+                "network_execution": "linux_netns_veth_tc_netem",
+                "measurement_class": "controlled_emulation",
+                "result_class": applied_result_class,
+            })
+        journal.register_files(
+            [
+                output / "full_matrix_plan.json",
+                output / "analysis_only_oracle_plan.json",
+                output / "environment.json",
+                output / "git_state.json",
+                output / "model_freeze_manifest.json",
+                output / "model_metadata.json",
+                output / "project_config_snapshot.json",
+                output / "selection.json",
+                output / "selection_scope.json",
+                output / "netem_plan.txt",
+                output / "resolved_config.json",
+                output / "resolved_config.yaml",
+                output / "storage_plan.json",
+            ],
+            plan_hash=plan["plan_hash"],
+            platform_class=run_environment["platform_class"],
+            environment_binding_hash=run_environment["environment_binding_hash"],
+            project_config_hash=project_snapshot["project_config_hash"],
+            security_policy_hash=project_snapshot["security_policy_hash"],
+            **manifest_execution_identity,
+        )
         if not args.apply:
             return {
                 "status": "dry_run",
@@ -2838,7 +3283,6 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         topology = LinuxNetemTopology(args.topology_prefix, apply=True)
         if not topology.capability.supported:
             raise RuntimeError(f"Linux netem execution unavailable: {topology.capability.reason}")
-        journal = AttemptJournal(output)
         existing_effective = journal.effective_by_task()
         skip_rows: list[dict[str, object]] = []
         runnable: list[dict[str, object]] = []
@@ -2879,6 +3323,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             output / "git_state.json",
             output / "model_freeze_manifest.json",
             output / "model_metadata.json",
+            output / "project_config_snapshot.json",
             output / "selection.json",
             output / "selection_scope.json",
             output / "netem_plan.txt",
@@ -2889,12 +3334,10 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         ],
             plan_hash=plan["plan_hash"],
             platform_class=run_environment["platform_class"],
-            result_class=(
-                "wsl2_netns_netem_real_protocol"
-                if run_environment["platform_class"] == "WSL2"
-                else "native_linux_netns_netem_real_protocol"
-            ),
             environment_binding_hash=run_environment["environment_binding_hash"],
+            project_config_hash=project_snapshot["project_config_hash"],
+            security_policy_hash=project_snapshot["security_policy_hash"],
+            **manifest_execution_identity,
         )
 
         if not runnable:
@@ -2902,6 +3345,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 output,
                 journal,
                 plan=plan,
+                result_class=applied_result_class,
                 expected_tasks=len(cumulative_task_keys),
                 analysis_only_count=len(cumulative_analysis_ids),
                 skipped=skipped,
@@ -2945,7 +3389,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 output / "netem_qdisc_validation.txt",
                 output / "netem_initial_validation.json",
                 output / "namespace_topology.json",
-            ])
+            ], **manifest_execution_identity)
             for task in runnable:
                 attempt_number, attempt_dir = journal.allocate(task)
                 try:
@@ -2962,6 +3406,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                         source_hash=source_hash,
                         certificates=certificates,
                         platform_metadata=run_environment,
+                        ablation_spec=ablation_spec,
                     )
                 except BaseException as exc:
                     transfer = _failure_from_exception(
@@ -2970,6 +3415,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                         attempt_number=attempt_number,
                         exc=exc,
                         platform_metadata=run_environment,
+                        ablation_spec=ablation_spec,
                     )
                     blocks = []
                     if not isinstance(exc, Exception):
@@ -2984,11 +3430,15 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 if interrupted is not None:
                     break
         atomic_write_json(output / "netem_cleanup.json", topology.cleanup_evidence)
-        journal.register_files([output / "netem_cleanup.json"])
+        journal.register_files(
+            [output / "netem_cleanup.json"],
+            **manifest_execution_identity,
+        )
         aggregate = _rebuild_from_attempts(
             output,
             journal,
             plan=plan,
+            result_class=applied_result_class,
             expected_tasks=len(cumulative_task_keys),
             analysis_only_count=len(cumulative_analysis_ids),
             skipped=skipped,
@@ -3043,6 +3493,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--only-method", nargs="+")
     parser.add_argument("--only-size", nargs="+", type=int)
     parser.add_argument("--only-content", nargs="+")
+    parser.add_argument("--only-repetition", nargs="+", type=int)
     parser.add_argument("--ppo-model-dir", type=Path)
     parser.add_argument("--bc-model-path", type=Path)
     parser.add_argument("--candidate-registry-root", type=Path)

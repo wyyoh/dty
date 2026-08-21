@@ -22,6 +22,8 @@ from sacf_rl.security import SecurityPolicy, TransportSecurityEvidence
 
 
 CandidateSelector = Callable[[np.ndarray, np.ndarray], int]
+ObservationTransform = Callable[[np.ndarray], np.ndarray]
+ActionMaskTransform = Callable[[np.ndarray], np.ndarray]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +40,11 @@ class PolicyDecisionRecord:
     baseline_reference_bps: float | None
     ood_score: float | None
     config: BlockConfig
+    base_action_mask_hash: str | None = None
+    effective_action_mask_hash: str | None = None
+    ablation_spec_hash: str | None = None
+    ablation_variant: str | None = None
+    ablation_reference: str | None = None
 
 
 @dataclass(slots=True)
@@ -81,6 +88,9 @@ class PolicyRunner:
         reward_schema_hash: str = DURATION_REWARD_SCHEMA_HASH,
         risk_config: RiskConfig | None = None,
         cooldown_blocks: int = 1,
+        observation_transform: ObservationTransform | None = None,
+        action_mask_transform: ActionMaskTransform | None = None,
+        ablation_metadata: Mapping[str, object] | None = None,
     ) -> None:
         if method not in {*baselines.keys(), *self.LEARNED_METHODS}:
             raise ValueError(f"unsupported runtime method: {method}")
@@ -115,6 +125,26 @@ class PolicyRunner:
         self.policy_version = policy_version
         self.reward_schema_hash = reward_schema_hash
         self.cooldown_blocks = cooldown_blocks
+        self.observation_transform = observation_transform
+        self.action_mask_transform = action_mask_transform
+        self.ablation_metadata = dict(ablation_metadata or {})
+        if self.ablation_metadata:
+            required = {
+                "ablation_spec_hash", "ablation_variant", "ablation_reference",
+            }
+            if set(self.ablation_metadata) != required or not all(
+                isinstance(self.ablation_metadata[name], str)
+                and bool(self.ablation_metadata[name])
+                for name in required
+            ):
+                raise ValueError("ablation metadata must contain three non-empty canonical fields")
+            spec_hash = str(self.ablation_metadata["ablation_spec_hash"])
+            if (
+                len(spec_hash) != 64
+                or spec_hash != spec_hash.lower()
+                or any(character not in "0123456789abcdef" for character in spec_hash)
+            ):
+                raise ValueError("ablation specification hash must be lowercase SHA-256")
         configured_risk = risk_config or RiskConfig(
             ood_threshold=ood_detector.threshold if ood_detector is not None else RiskConfig().ood_threshold
         )
@@ -133,6 +163,30 @@ class PolicyRunner:
         self._blocks_since_switch = cooldown_blocks
         self._switches: list[int] = []
         self._baseline_latch_reason: str | None = None
+
+    def _effective_mask(self, base_mask: np.ndarray) -> np.ndarray:
+        base = np.asarray(base_mask, dtype=np.bool_)
+        if base.shape != (len(self.codec),) or not np.any(base):
+            raise RuntimeError("hard safety shield emitted an invalid action mask")
+        if self.action_mask_transform is None:
+            return base.copy()
+        effective = np.asarray(self.action_mask_transform(base.copy()), dtype=np.bool_)
+        if effective.shape != base.shape or not np.any(effective):
+            raise RuntimeError("deployment action clamp emitted an invalid mask")
+        if np.any(effective & ~base):
+            raise RuntimeError("deployment action clamp attempted to bypass hard safety")
+        return effective.copy()
+
+    def _effective_observation(self, base_observation: np.ndarray) -> np.ndarray:
+        base = np.asarray(base_observation)
+        if self.observation_transform is None:
+            return base.copy()
+        effective = np.asarray(self.observation_transform(base.copy()))
+        if effective.shape != base.shape or effective.dtype != base.dtype:
+            raise RuntimeError("deployment input occlusion changed the frozen state schema")
+        if not np.all(np.isfinite(effective)):
+            raise RuntimeError("deployment input occlusion emitted non-finite state")
+        return effective.copy()
 
     @property
     def latest_snapshot(self) -> TelemetrySnapshot:
@@ -189,9 +243,10 @@ class PolicyRunner:
             )
         provisional_fallback = self._initial_fallback_id()
         mask_result = self.shield.legal_mask(self._safety_context(provisional_fallback))
-        mask = mask_result.mask
+        base_mask = mask_result.mask
+        mask = self._effective_mask(base_mask)
         baseline = int(self.baselines["FCST"].decide(snapshot, mask, self.codec))
-        observation = self.state_builder.build(self.history)
+        observation = self._effective_observation(self.state_builder.build(self.history))
         started = time.perf_counter()
         reasons: list[str] = []
         candidate_latched = self.method == "Guarded" and self._baseline_latch_reason is not None
@@ -254,6 +309,15 @@ class PolicyRunner:
             baseline_reference_bps=baseline_reference,
             ood_score=ood_score,
             config=config,
+            base_action_mask_hash=hashlib.sha256(
+                base_mask.astype(np.uint8).tobytes()
+            ).hexdigest(),
+            effective_action_mask_hash=hashlib.sha256(
+                mask.astype(np.uint8).tobytes()
+            ).hexdigest(),
+            ablation_spec_hash=self.ablation_metadata.get("ablation_spec_hash"),  # type: ignore[arg-type]
+            ablation_variant=self.ablation_metadata.get("ablation_variant"),  # type: ignore[arg-type]
+            ablation_reference=self.ablation_metadata.get("ablation_reference"),  # type: ignore[arg-type]
         )
         self._pending = _PendingDecision(record, observation.copy(), mask.copy())
         return config
@@ -274,7 +338,7 @@ class PolicyRunner:
         if snapshot.block_id != pending.record.block_id + 1:
             raise RuntimeError("next telemetry does not follow the pending superblock")
         self.history.append(snapshot)
-        next_observation = self.state_builder.build(self.history)
+        next_observation = self._effective_observation(self.state_builder.build(self.history))
         previous = self._current_action_id
         current = pending.record.executed_action_id
         switched = previous is not None and previous != current
@@ -284,7 +348,8 @@ class PolicyRunner:
         next_mask = np.zeros(len(self.codec), dtype=np.bool_)
         if not terminated:
             fallback = self._initial_fallback_id()
-            next_mask = self.shield.legal_mask(self._safety_context(fallback)).mask
+            next_base_mask = self.shield.legal_mask(self._safety_context(fallback)).mask
+            next_mask = self._effective_mask(next_base_mask)
         reward = -float(duration_s)
         observed = dict(counters or {})
         transition = RLTransition(

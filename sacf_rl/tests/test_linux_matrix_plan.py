@@ -130,6 +130,7 @@ def test_filters_and_start_index_preserve_global_task_identity() -> None:
         only_methods={"FCST", "Guarded"},
         only_sizes={100},
         only_contents={"mixed"},
+        only_repetitions={1},
         start_index=10,
     )
     assert len(selected) == 2

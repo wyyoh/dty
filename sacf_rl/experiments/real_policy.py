@@ -67,6 +67,10 @@ class RealPolicySessionBuilder:
         trajectory_buffer: TrajectoryBuffer | None = None,
         guard_event_handler: GuardEventHandler | None = None,
         max_memory_mib: float = 512.0,
+        observation_transform: Callable[[np.ndarray], np.ndarray] | None = None,
+        action_mask_transform: Callable[[np.ndarray], np.ndarray] | None = None,
+        ablation_metadata: Mapping[str, object] | None = None,
+        ablation_evidence: Mapping[str, object] | None = None,
     ) -> None:
         if source_size <= 0:
             raise ValueError("real policy source_size must be positive")
@@ -95,6 +99,17 @@ class RealPolicySessionBuilder:
         self.guard_event_handler = guard_event_handler
         self.guard_registry_events: list[dict[str, object]] = []
         self.max_memory_mib = max_memory_mib
+        self.observation_transform = observation_transform
+        self.action_mask_transform = action_mask_transform
+        self.ablation_metadata = dict(ablation_metadata or {})
+        self.ablation_evidence = dict(ablation_evidence or {})
+        if bool(self.ablation_metadata) != bool(self.ablation_evidence):
+            raise ValueError("ablation metadata and invocation evidence must be supplied together")
+        if self.ablation_metadata and any(
+            self.ablation_evidence.get(name) != value
+            for name, value in self.ablation_metadata.items()
+        ):
+            raise ValueError("ablation invocation evidence differs from canonical metadata")
         self.codec = ActionCodec()
         self.baselines = load_baselines(baseline_config_path, self.codec)
         self.total_blocks = math.ceil(source_size / superblock_size)
@@ -194,6 +209,9 @@ class RealPolicySessionBuilder:
             trajectory_buffer=self.trajectory_buffer,
             policy_version=policy_version,
             reward_schema_hash=DURATION_REWARD_SCHEMA_HASH,
+            observation_transform=self.observation_transform,
+            action_mask_transform=self.action_mask_transform,
+            ablation_metadata=self.ablation_metadata,
         )
         cumulative_plain = 0
         previous_retransmissions = metric_int(initial_metrics, "retransmissions") or 0
