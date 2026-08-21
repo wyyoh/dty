@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import socket
 import subprocess
 import threading
@@ -278,8 +279,14 @@ def test_linux_netem_plan_uses_three_namespaces_and_shapes_both_directions() -> 
     assert "ip netns add sacftc" in plan
     assert "ip netns add sacftr" in plan
     assert "ip netns add sacfts" in plan
-    assert "ip netns exec sacftr tc qdisc replace dev sacftrc" in plan
-    assert "ip netns exec sacftr tc qdisc replace dev sacftrs" in plan
+    assert shlex.join((
+        "ip", "netns", "exec", "sacftr", topology.tc_binary,
+        "qdisc", "replace", "dev", "sacftrc",
+    )) in plan
+    assert shlex.join((
+        "ip", "netns", "exec", "sacftr", topology.tc_binary,
+        "qdisc", "replace", "dev", "sacftrs",
+    )) in plan
     assert "net.ipv4.ip_forward=1" in plan
     assert topology.server_ip == "10.241.2.2"
 
