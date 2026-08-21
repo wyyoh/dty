@@ -214,23 +214,7 @@ def _bind_project_snapshot_to_plan(
             "project_config_hash": project_hash,
             "security_policy_hash": security_hash,
         })
-        task["task_key"] = stable_task_key({
-            "git_commit": task["git_commit"],
-            "config_hash": task["config_hash"],
-            "project_config_hash": project_hash,
-            "security_policy_hash": security_hash,
-            "scenario_id": task["scenario_id"],
-            "condition_hash": task["condition_hash"],
-            "method": task["method"],
-            "model_binding_hash": task["model_binding_hash"],
-            "action_schema_hash": task["action_schema_hash"],
-            "state_schema_hash": task["state_schema_hash"],
-            "state_stats_hash": task["state_stats_hash"],
-            "candidate_evaluation_authorization_hash": task.get(
-                "candidate_evaluation_authorization_hash"
-            ),
-            "timeout_s": timeout_s,
-        })
+        task["task_key"] = stable_task_key(task)
         tasks.append(task)
     analysis_only: list[dict[str, object]] = []
     for raw in plan.get("analysis_only", []):  # type: ignore[union-attr]

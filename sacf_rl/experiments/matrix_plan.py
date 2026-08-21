@@ -15,6 +15,24 @@ PLAN_HASH_DOMAIN = "sacf-linux-netem-plan-v1"
 ORDER_HASH_DOMAIN = "sacf-linux-netem-method-order-v1"
 ANALYSIS_HASH_DOMAIN = "sacf-linux-netem-analysis-v1"
 
+TASK_IDENTITY_FIELDS = (
+    "git_commit",
+    "config_hash",
+    "scenario_id",
+    "condition_hash",
+    "method",
+    "model_binding_hash",
+    "action_schema_hash",
+    "state_schema_hash",
+    "state_stats_hash",
+    "candidate_evaluation_authorization_hash",
+    "timeout_s",
+)
+TASK_PROJECT_SCOPE_FIELDS = (
+    "project_config_hash",
+    "security_policy_hash",
+)
+
 
 def canonical_json_bytes(value: object) -> bytes:
     return json.dumps(
@@ -104,10 +122,6 @@ def balanced_method_order(
     return tuple(shuffled[rotation:] + shuffled[:rotation])
 
 
-def stable_task_key(payload: Mapping[str, object]) -> str:
-    return domain_hash(TASK_HASH_DOMAIN, dict(payload))
-
-
 def validate_timeout_s(value: object, *, label: str = "timeout_s") -> float:
     """Return the canonical positive finite timeout used by immutable plans."""
 
@@ -117,6 +131,38 @@ def validate_timeout_s(value: object, *, label: str = "timeout_s") -> float:
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"{label} must be a finite positive number")
     return timeout_s
+
+
+def canonical_task_binding(payload: Mapping[str, object]) -> dict[str, object]:
+    """Project a task onto the one canonical hash-binding contract.
+
+    Plans are first created without an effective ProjectConfig scope, then the
+    runner binds both the normalized project configuration and security policy
+    before publication.  Those two fields are an atomic pair: accepting only
+    one would create a third, ambiguous task identity contract.
+    """
+
+    project_scope_presence = tuple(field in payload for field in TASK_PROJECT_SCOPE_FIELDS)
+    if any(project_scope_presence) and not all(project_scope_presence):
+        raise ValueError("task project/security scope binding is incomplete")
+    fields = list(TASK_IDENTITY_FIELDS)
+    if all(project_scope_presence):
+        fields[2:2] = TASK_PROJECT_SCOPE_FIELDS
+    missing = [field for field in fields if field not in payload]
+    if missing:
+        raise ValueError(f"task identity binding omits fields: {', '.join(missing)}")
+    binding = {field: payload[field] for field in fields}
+    binding["timeout_s"] = validate_timeout_s(
+        binding["timeout_s"],
+        label="task identity timeout_s",
+    )
+    return binding
+
+
+def stable_task_key(payload: Mapping[str, object]) -> str:
+    """Hash only the canonical identity fields from an unbound or bound task."""
+
+    return domain_hash(TASK_HASH_DOMAIN, canonical_task_binding(payload))
 
 
 def build_matrix_plan(

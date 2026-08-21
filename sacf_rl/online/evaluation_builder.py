@@ -317,23 +317,10 @@ def _verify_selected_scope(
             != timeout_s
         ):
             raise ValueError("planned task project/security/timeout binding differs")
-        expected_key = stable_task_key(
-            {
-                "git_commit": task.get("git_commit"),
-                "config_hash": task.get("config_hash"),
-                "project_config_hash": task.get("project_config_hash"),
-                "security_policy_hash": task.get("security_policy_hash"),
-                "scenario_id": task.get("scenario_id"),
-                "condition_hash": task.get("condition_hash"),
-                "method": task.get("method"),
-                "model_binding_hash": task.get("model_binding_hash"),
-                "action_schema_hash": task.get("action_schema_hash"),
-                "state_schema_hash": task.get("state_schema_hash"),
-                "state_stats_hash": task.get("state_stats_hash"),
-                AUTHORIZATION_COLUMN: task.get(AUTHORIZATION_COLUMN),
-                "timeout_s": timeout_s,
-            }
-        )
+        try:
+            expected_key = stable_task_key(task)
+        except ValueError as exc:
+            raise ValueError("full matrix plan contains a non-canonical task key") from exc
         if task.get("task_key") != expected_key:
             raise ValueError("full matrix plan contains a non-canonical task key")
 

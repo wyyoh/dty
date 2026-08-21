@@ -18,8 +18,13 @@ from sacf_rl.experiments.matrix_plan import (
     ConditionSpec,
     build_matrix_plan,
     domain_hash,
+    stable_task_key,
 )
-from sacf_rl.experiments.linux_netem_runner import build_parser as build_netem_parser, run
+from sacf_rl.experiments.linux_netem_runner import (
+    _bind_project_snapshot_to_plan,
+    build_parser as build_netem_parser,
+    run,
+)
 from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH, TrajectoryBuffer
 from sacf_rl.online.learner import train_conservative_offline_q
 from sacf_rl.online.registry import (
@@ -36,7 +41,12 @@ from sacf_rl.tests.formal_lineage_fixture import (
     registered_formal_manifest_for_records,
 )
 from sacf_rl.tests.test_online_shadow import trajectory
-from scripts.export_effective_transitions import _resolved_matrix_contract, export_dataset
+from scripts.export_effective_transitions import (
+    _resolved_matrix_contract,
+    _validate_plan,
+    _validate_plan_against_resolved,
+    export_dataset,
+)
 
 
 def _formal_run(
@@ -85,6 +95,15 @@ def _formal_run(
         state_schema_hash=builder.schema_hash,
         state_stats_hash=builder.stats_hash,
         timeout_s=300.0,
+    )
+    project_config_hash = domain_hash("test-project-config-v1", {"fixture": "formal"})
+    security_policy_hash = domain_hash("test-security-policy-v1", {"fixture": "formal"})
+    plan = _bind_project_snapshot_to_plan(
+        plan,
+        {
+            "project_config_hash": project_config_hash,
+            "security_policy_hash": security_policy_hash,
+        },
     )
     journal = AttemptJournal(root)
     for task in plan["tasks"]:
@@ -179,6 +198,8 @@ def _formal_run(
             "plan_hash": plan["plan_hash"],
             "execution_scope": "linux_three_namespace_netem",
             "apply_requested": True,
+            "project_config_hash": project_config_hash,
+            "security_policy_hash": security_policy_hash,
             "network_profiles": list(profiles),
             "linux_netem_profiles": list(profiles),
             "methods": list(FORMAL_METHODS),
@@ -345,6 +366,8 @@ def test_formal_collection_config_has_exact_task_transition_and_exposure_counts(
     repetitions = int(raw["repetitions"])
     resolved = dict(raw)
     resolved["linux_netem_profiles"] = list(profiles)
+    resolved["project_config_hash"] = "a" * 64
+    resolved["security_policy_hash"] = "b" * 64
     matrix_contract = _resolved_matrix_contract(resolved)
     contract = raw["formal_transition_export"]["dynamic_exposure_contract"]
     dynamic_task_count = (
@@ -364,6 +387,76 @@ def test_formal_collection_config_has_exact_task_transition_and_exposure_counts(
     assert matrix_contract["task_count"] == 288
     assert matrix_contract["transition_count"] == 1224
     assert dynamic_task_count == 12
+
+
+def test_formal_collection_production_plan_has_canonical_scoped_task_keys(
+    tmp_path: Path,
+) -> None:
+    config = (
+        Path(__file__).resolve().parents[1]
+        / "configs"
+        / "experiment_wsl_cql_collection.yaml"
+    )
+    output = tmp_path / "production-plan"
+    result = run(build_netem_parser().parse_args([
+        "--config",
+        str(config),
+        "--output",
+        str(output),
+    ]))
+
+    assert result["status"] == "dry_run"
+    assert result["planned_deployable"] == 288
+    plan = json.loads((output / "full_matrix_plan.json").read_text(encoding="utf-8"))
+    resolved = json.loads((output / "resolved_config.json").read_text(encoding="utf-8"))
+    tasks = _validate_plan(plan)
+    contract = _resolved_matrix_contract(resolved)
+    _validate_plan_against_resolved(plan, tasks, contract)
+    assert len(tasks) == 288
+    assert all(task["project_config_hash"] == plan["project_config_hash"] for task in tasks)
+    assert all(task["security_policy_hash"] == plan["security_policy_hash"] for task in tasks)
+    tampered_resolved = dict(resolved)
+    tampered_resolved["project_config_hash"] = "0" * 64
+    with pytest.raises(RuntimeError, match="resolved-config project/security"):
+        _validate_plan_against_resolved(
+            plan,
+            tasks,
+            _resolved_matrix_contract(tampered_resolved),
+        )
+
+
+@pytest.mark.parametrize("field", ["project_config_hash", "security_policy_hash"])
+def test_formal_collection_rejects_resigned_scoped_task_identity_tamper(
+    tmp_path: Path,
+    field: str,
+) -> None:
+    config = (
+        Path(__file__).resolve().parents[1]
+        / "configs"
+        / "experiment_wsl_cql_collection.yaml"
+    )
+    output = tmp_path / f"tampered-production-plan-{field}"
+    run(build_netem_parser().parse_args([
+        "--config",
+        str(config),
+        "--output",
+        str(output),
+    ]))
+    plan = json.loads((output / "full_matrix_plan.json").read_text(encoding="utf-8"))
+    invalid_global = json.loads(json.dumps(plan))
+    invalid_global[field] = "invalid"
+    invalid_global.pop("plan_hash")
+    invalid_global["plan_hash"] = domain_hash(PLAN_HASH_DOMAIN, invalid_global)
+    with pytest.raises(RuntimeError, match="project/security bindings are invalid"):
+        _validate_plan(invalid_global)
+
+    plan["tasks"][0][field] = "0" * 64
+    plan["tasks"][0]["task_key"] = stable_task_key(plan["tasks"][0])
+    plan.pop("plan_hash")
+    plan["plan_hash"] = domain_hash(PLAN_HASH_DOMAIN, plan)
+
+    with pytest.raises(RuntimeError, match="task differs from global bindings"):
+        _validate_plan(plan)
 
 
 def test_offline_learn_minimum_records_1224_fails_before_training(tmp_path: Path) -> None:

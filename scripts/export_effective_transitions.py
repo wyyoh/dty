@@ -114,6 +114,10 @@ def _validate_plan(plan: Mapping[str, object]) -> list[dict[str, object]]:
         or plan.get("deployable_transfer_count") != len(tasks_raw)
     ):
         raise RuntimeError("full matrix plan execution identity or task count is invalid")
+    project_config_hash = plan.get("project_config_hash")
+    security_policy_hash = plan.get("security_policy_hash")
+    if not _valid_sha256(project_config_hash) or not _valid_sha256(security_policy_hash):
+        raise RuntimeError("full matrix plan project/security bindings are invalid")
     model_bindings = plan.get("model_binding_hashes")
     method_schemas = plan.get("method_state_schema_hashes")
     method_stats = plan.get("method_state_stats_hashes")
@@ -136,27 +140,20 @@ def _validate_plan(plan: Mapping[str, object]) -> list[dict[str, object]]:
         task = dict(raw)
         if task.get("global_index") != expected_index:
             raise RuntimeError("full matrix plan global indexes are not contiguous")
-        binding = {
-            "git_commit": task.get("git_commit"),
-            "config_hash": task.get("config_hash"),
-            "scenario_id": task.get("scenario_id"),
-            "condition_hash": task.get("condition_hash"),
-            "method": task.get("method"),
-            "model_binding_hash": task.get("model_binding_hash"),
-            "action_schema_hash": task.get("action_schema_hash"),
-            "state_schema_hash": task.get("state_schema_hash"),
-            "state_stats_hash": task.get("state_stats_hash"),
-            "candidate_evaluation_authorization_hash": task.get(
-                "candidate_evaluation_authorization_hash"
-            ),
-            "timeout_s": task.get("timeout_s"),
-        }
         task_key = task.get("task_key")
-        if task_key != stable_task_key(binding) or task_key in task_keys:
+        try:
+            expected_task_key = stable_task_key(task)
+        except ValueError as exc:
+            raise RuntimeError(
+                "full matrix plan task identity is invalid or duplicated"
+            ) from exc
+        if task_key != expected_task_key or task_key in task_keys:
             raise RuntimeError("full matrix plan task identity is invalid or duplicated")
         if (
             task.get("git_commit") != plan.get("git_commit")
             or task.get("config_hash") != plan.get("config_hash")
+            or task.get("project_config_hash") != project_config_hash
+            or task.get("security_policy_hash") != security_policy_hash
             or task.get("action_schema_hash") != plan.get("action_schema_hash")
             or task.get("timeout_s") != plan.get("timeout_s")
             or task.get("model_binding_hash") != model_bindings.get(task.get("method"))
@@ -212,6 +209,10 @@ def _resolved_sizes(value: object, *, label: str) -> list[int]:
 def _resolved_matrix_contract(resolved: Mapping[str, object]) -> dict[str, object]:
     """Derive the exact formal production matrix from the registered snapshot."""
 
+    project_config_hash = resolved.get("project_config_hash")
+    security_policy_hash = resolved.get("security_policy_hash")
+    if not _valid_sha256(project_config_hash) or not _valid_sha256(security_policy_hash):
+        raise RuntimeError("resolved_config project/security bindings are invalid")
     real = resolved.get("real_protocols")
     if not isinstance(real, Mapping):
         raise RuntimeError("resolved_config has no real_protocols matrix")
@@ -300,6 +301,8 @@ def _resolved_matrix_contract(resolved: Mapping[str, object]) -> dict[str, objec
         "condition_count": condition_count,
         "task_count": task_count,
         "transition_count": transition_count,
+        "project_config_hash": project_config_hash,
+        "security_policy_hash": security_policy_hash,
     }
 
 
@@ -308,6 +311,14 @@ def _validate_plan_against_resolved(
     tasks: Sequence[Mapping[str, object]],
     contract: Mapping[str, object],
 ) -> None:
+    if any(
+        resolved_value != plan.get(field)
+        for field, resolved_value in (
+            ("project_config_hash", contract.get("project_config_hash")),
+            ("security_policy_hash", contract.get("security_policy_hash")),
+        )
+    ):
+        raise RuntimeError("resolved-config project/security bindings differ from the plan")
     expected_combinations = set(product(
         contract["profiles"],
         contract["transports"],
