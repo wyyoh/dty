@@ -236,6 +236,17 @@ def run_tls_loopback_transfer(
 
     source_size = Path(source).stat().st_size
     final_config = sender.last_config
+    initial_retransmissions = initial_metrics.get("retransmissions")
+    final_retransmissions = raw_metrics.get("retransmissions")
+    retransmissions_delta = (
+        int(final_retransmissions) - int(initial_retransmissions)
+        if isinstance(initial_retransmissions, int)
+        and not isinstance(initial_retransmissions, bool)
+        and isinstance(final_retransmissions, int)
+        and not isinstance(final_retransmissions, bool)
+        and final_retransmissions >= initial_retransmissions
+        else None
+    )
     telemetry = TelemetrySnapshot(
         timestamp_s=elapsed_s,
         backend="tcp_tls13",
@@ -247,8 +258,9 @@ def run_tls_loopback_transfer(
         goodput_bps=source_size * 8 / max(elapsed_s, 1e-9),
         send_rate_bps=sender.bytes_framed * 8 / max(elapsed_s, 1e-9),
         srtt_ms=raw_metrics.get("srtt_ms"),  # type: ignore[arg-type]
+        min_rtt_ms=raw_metrics.get("min_rtt_ms"),  # type: ignore[arg-type]
         rttvar_ms=raw_metrics.get("rttvar_ms"),  # type: ignore[arg-type]
-        retransmissions=raw_metrics.get("retransmissions"),  # type: ignore[arg-type]
+        retransmissions=retransmissions_delta,
         cwnd_bytes=raw_metrics.get("cwnd_bytes"),  # type: ignore[arg-type]
         bytes_in_flight=raw_metrics.get("bytes_in_flight"),  # type: ignore[arg-type]
         current_compression_id=final_config.compression_id if final_config else 0,

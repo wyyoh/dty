@@ -17,6 +17,7 @@ class EpisodeScenario:
     split: str
     seed: int
     source_profile: str
+    transport: str
     network_profile: NetworkProfile
     profile_offset_s: float
     file_size_bytes: int
@@ -32,6 +33,7 @@ class EpisodeScenario:
             "split": self.split,
             "seed": self.seed,
             "source_profile": self.source_profile,
+            "transport": self.transport,
             "profile_offset_s": self.profile_offset_s,
             "file_size_bytes": self.file_size_bytes,
             "compressibility": self.compressibility,
@@ -52,11 +54,12 @@ class ScenarioSampler:
         profile_names: Sequence[str],
         file_sizes_bytes: Sequence[int],
         content_types: Sequence[str],
+        transports: Sequence[str] = ("tcp_tls13", "quic_v1_tls13"),
         split: str,
     ) -> None:
         if split not in {"training", "evaluation"}:
             raise ValueError("scenario split must be training or evaluation")
-        if not profile_names or not file_sizes_bytes or not content_types:
+        if not profile_names or not file_sizes_bytes or not content_types or not transports:
             raise ValueError("scenario domains must be non-empty")
         missing = set(profile_names) - profiles.keys()
         if missing:
@@ -66,10 +69,14 @@ class ScenarioSampler:
         allowed_content = {"compressible", "mixed", "incompressible"}
         if not set(content_types) <= allowed_content:
             raise ValueError("unsupported scenario content type")
+        allowed_transports = {"tcp_tls13", "quic_v1_tls13"}
+        if not set(transports) <= allowed_transports or len(set(transports)) != len(transports):
+            raise ValueError("unsupported or duplicate scenario transport")
         self.profiles = dict(profiles)
         self.profile_names = tuple(profile_names)
         self.file_sizes_bytes = tuple(int(value) for value in file_sizes_bytes)
         self.content_types = tuple(content_types)
+        self.transports = tuple(transports)
         self.split = split
 
     @staticmethod
@@ -113,6 +120,10 @@ class ScenarioSampler:
         offset = rng.uniform(0.0, offset_limit)
         content_type = rng.choice(self.content_types)
         compressibility, entropy = self._content(rng, content_type)
+        # Keep short sequential calibration/training streams balanced.  The
+        # target capability is still seed-deterministic and is bound into the
+        # scenario identity; it is never inferred from the backend name.
+        transport = self.transports[seed % len(self.transports)]
         payload = {
             "split": self.split,
             "seed": seed,
@@ -120,6 +131,7 @@ class ScenarioSampler:
             "offset": round(offset, 9),
             "file_size": rng.choice(self.file_sizes_bytes),
             "content_type": content_type,
+            "transport": transport,
         }
         scenario_id = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -129,6 +141,7 @@ class ScenarioSampler:
             split=self.split,
             seed=seed,
             source_profile=profile_name,
+            transport=transport,
             network_profile=profile,
             profile_offset_s=offset,
             file_size_bytes=int(payload["file_size"]),
@@ -145,6 +158,8 @@ class ScenarioSampler:
             "profile_names": list(self.profile_names),
             "file_sizes_bytes": list(self.file_sizes_bytes),
             "content_types": list(self.content_types),
+            "transports": list(self.transports),
+            "transport_assignment": "episode_seed_modulo_balanced",
             "seeded": True,
             "profile_start_offset_randomized": True,
             "network_perturbations": ["bandwidth", "delay", "loss", "jitter"],

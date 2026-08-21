@@ -43,24 +43,14 @@ _CAMPAIGN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 
 CONTENT_FEATURES = ("entropy_fraction", "compressibility")
 PROTOCOL_TELEMETRY_FEATURES = (
-    "log_goodput_bps",
-    "log_send_rate_bps",
-    "log_bandwidth_estimate_bps",
+    "log_previous_block_goodput_bps",
+    "log_previous_block_effective_framed_rate_bps",
     "srtt_s",
     "min_rtt_s",
     "rttvar_s",
-    "loss_rate",
-    "reorder_rate",
-    "duplicate_rate",
-    "log_retransmissions",
-    "log_timeout_count",
-    "log_pto_count",
+    "transport_tcp_tls",
+    "transport_quic_tls",
     "log_cwnd_bytes",
-    "log_bytes_in_flight",
-    "log_pacing_rate_bps",
-    "log_delivery_rate_bps",
-    "app_feedback_delay_s",
-    "queue_delay_s",
 )
 
 

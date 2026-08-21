@@ -16,12 +16,25 @@ import numpy as np
 import yaml
 
 from sacf_rl.ablations.spec import AblationSpec, REFERENCE_VARIANT
+from sacf_rl.ablations.surrogate_only import (
+    COUNTERFACTUAL_RESULT_CLASS,
+    PROJECT_CONFIG_HASH_DOMAIN,
+    REAL_SECURITY_STATUS,
+    SOURCE_SECURITY_POLICY_HASH_DOMAIN,
+    SURROGATE_SECURITY_POLICY_HASH_DOMAIN,
+)
+from sacf_rl.common.config import load_project_config
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.common.provenance import atomic_write_json
+from sacf_rl.control_plane.actions import ActionCodec
+from sacf_rl.control_plane.state import StateBuilder
+from sacf_rl.data_plane.models import TransportSecurityProfile
 from sacf_rl.experiments.matrix_plan import (
     PLAN_HASH_DOMAIN,
     domain_hash as matrix_domain_hash,
 )
+from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH
+from sacf_rl.security import SecurityPolicy
 
 
 PAIR_FIELDS = (
@@ -32,6 +45,11 @@ ORDERING_HASH_DOMAIN = "sacf-ablation-condition-balanced-order-v1"
 INVOCATION_HASH_DOMAIN = "sacf-ablation-real-invocation-v1"
 MASK_TRACE_HASH_DOMAIN = "sacf-ablation-action-mask-trace-v1"
 PAIR_HASH_DOMAIN = "sacf-ablation-reference-pair-v1"
+NO_SAFETY_PLAN_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-plan-v2"
+NO_SAFETY_EXECUTION_CLASS = "surrogate_test_only"
+NO_SAFETY_TRANSPORT_DIMENSION = "surrogate_target_conditioning_only"
+NO_SAFETY_PROJECTION_CLASS = "application_policy_projection_no_real_transport"
+NO_SAFETY_TRANSPORT_EVIDENCE = "none_surrogate_no_real_channel"
 VALIDATION_MODES = frozenset({"complete_campaign", "unit_incomplete"})
 
 
@@ -159,7 +177,11 @@ def _validate_execution_journal(
             raise ValueError("completed ablation campaign omitted its actual-order journal")
         return None
     journal = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(journal, dict) or journal.get("schedule_hash") != schedule["schedule_hash"]:
+    if (
+        not isinstance(journal, dict)
+        or journal.get("schema_version") != 1
+        or journal.get("schedule_hash") != schedule["schedule_hash"]
+    ):
         raise ValueError("real execution journal belongs to another balanced schedule")
     events = journal.get("events")
     if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
@@ -184,55 +206,77 @@ def _validate_execution_journal(
                 "variant": entry["variant"],
                 "ablation_spec_hash": entry["ablation_spec_hash"],
             }
-    starts = [event for event in events if event.get("phase") == "started"]
-    terminals = {
-        (str(event.get("invocation_key")), int(event.get("attempt_number", 0))): event
-        for event in events
-        if event.get("phase") in {"completed", "failed"}
-    }
-    passes: list[list[int]] = []
-    pass_events: list[list[dict[str, object]]] = []
-    current: list[int] = []
-    current_events: list[dict[str, object]] = []
-    for event in starts:
-        ordinal = int(event.get("scheduled_invocation_ordinal", -1))
-        if ordinal == 0 and current:
-            passes.append(current)
-            pass_events.append(current_events)
-            current = []
-            current_events = []
-        if ordinal != len(current) or ordinal not in expected:
-            raise ValueError("actual ablation invocation order differs from the frozen schedule")
+    conditions = schedule["conditions"]  # type: ignore[index]
+    if (
+        len(expected) != len(conditions) * variant_count
+        or set(expected) != set(range(len(expected)))
+    ):
+        raise ValueError("real ablation schedule invocation ordinals are not contiguous")
+
+    def validate_event(
+        event: Mapping[str, object],
+        ordinal: int,
+        phase: str,
+    ) -> None:
+        if event.get("phase") != phase:
+            raise ValueError(
+                "actual ablation invocation order is not a completed prefix with one pending start"
+            )
         if any(event.get(field) != value for field, value in expected[ordinal].items()):
-            raise ValueError("actual ablation invocation lost a condition/variant/spec binding")
+            raise ValueError("actual ablation invocation order differs from the frozen schedule")
         if event.get("invocation_key") != _domain_hash(
             INVOCATION_HASH_DOMAIN, expected[ordinal]
         ):
             raise ValueError("actual ablation invocation key hash mismatch")
-        current.append(ordinal)
-        current_events.append(event)
-    if current:
-        passes.append(current)
-        pass_events.append(current_events)
-    if require_complete_pass and (
-        not passes or passes[-1] != list(range(len(expected)))
-    ):
+        attempt_number = event.get("attempt_number")
+        if (
+            not isinstance(attempt_number, int)
+            or isinstance(attempt_number, bool)
+            or attempt_number != 1
+        ):
+            raise ValueError(
+                "balanced ablation retry evidence requires a distinct campaign root"
+            )
+
+    completed = 0
+    event_index = 0
+    pending = False
+    while event_index < len(events):
+        if completed >= len(expected):
+            raise ValueError("actual ablation journal contains a duplicate or extra pass")
+        started = events[event_index]
+        validate_event(started, completed, "started")
+        if event_index + 1 == len(events):
+            pending = True
+            break
+        terminal = events[event_index + 1]
+        terminal_phase = terminal.get("phase")
+        if terminal_phase not in {"completed", "failed"}:
+            raise ValueError("actual ablation journal has conflicting pending invocations")
+        validate_event(terminal, completed, str(terminal_phase))
+        if terminal.get("attempt_number") != started.get("attempt_number"):
+            raise ValueError("actual ablation journal attempt binding mismatch")
+        if terminal_phase == "failed":
+            raise ValueError(
+                "actual ablation journal has a parent failed terminal; use a new campaign root"
+            )
+        if terminal.get("child_status") != "complete":
+            raise ValueError(
+                "actual ablation completed terminal lacks a complete child invocation"
+            )
+        completed += 1
+        event_index += 2
+    complete = completed == len(expected) and not pending
+    if require_complete_pass and not complete:
         raise ValueError("completed ablation campaign has no complete balanced-order pass")
-    if require_complete_pass and any(
-        terminals.get(
-            (str(event.get("invocation_key")), int(event.get("attempt_number", 0))),
-            {},
-        ).get("phase") != "completed"
-        for event in pass_events[-1]
-    ):
-        raise ValueError("completed ablation campaign's final pass has an unfinished invocation")
     return {
         "path": path.name,
         "sha256": sha256_file(path),
         "events": len(events),
-        "started_invocations": len(starts),
-        "passes": len(passes),
-        "last_pass_complete": bool(passes and passes[-1] == list(range(len(expected)))),
+        "started_invocations": completed + int(pending),
+        "completed_invocations": completed,
+        "passes": int(bool(events)),
+        "last_pass_complete": complete,
     }
 
 
@@ -334,6 +378,7 @@ def _validate_child_run_binding(
     *,
     execution_commit: str,
     require_present: bool,
+    frozen_contract: Mapping[str, object] | None,
 ) -> dict[str, dict[str, object]] | None:
     """Validate one child inventory, immutable plan, and task index."""
 
@@ -372,6 +417,27 @@ def _validate_child_run_binding(
         or plan.get("git_commit") != execution_commit
     ):
         raise ValueError(f"{spec.variant} matrix plan lost its config/commit binding")
+    current_action_hash = ActionCodec().schema_hash
+    current_state_hash = StateBuilder().schema_hash
+    if (
+        plan.get("action_schema_hash") != current_action_hash
+        or plan.get("state_schema_hash") != current_state_hash
+        or not _is_sha256(plan.get("state_stats_hash"))
+    ):
+        raise ValueError(f"{spec.variant} matrix plan is not bound to the current schemas")
+    model_bindings = plan.get("model_binding_hashes")
+    method_schemas = plan.get("method_state_schema_hashes")
+    method_stats = plan.get("method_state_stats_hashes")
+    if (
+        not isinstance(model_bindings, dict)
+        or set(model_bindings) != {spec.runtime_method}
+        or not _is_sha256(model_bindings.get(spec.runtime_method))
+        or method_schemas != {spec.runtime_method: current_state_hash}
+        or not isinstance(method_stats, dict)
+        or set(method_stats) != {spec.runtime_method}
+        or not _is_sha256(method_stats.get(spec.runtime_method))
+    ):
+        raise ValueError(f"{spec.variant} matrix plan method/model bindings are invalid")
 
     tasks_raw = plan.get("tasks")
     if not isinstance(tasks_raw, list) or not all(isinstance(task, dict) for task in tasks_raw):
@@ -386,8 +452,14 @@ def _validate_child_run_binding(
             task.get("git_commit") != execution_commit
             or task.get("config_hash") != config_hash
             or task.get("method") != spec.runtime_method
+            or task.get("model_binding_hash") != model_bindings[spec.runtime_method]
+            or task.get("action_schema_hash") != current_action_hash
+            or task.get("state_schema_hash") != current_state_hash
+            or task.get("state_stats_hash") != method_stats[spec.runtime_method]
         ):
-            raise ValueError(f"{spec.variant} matrix plan task lost its commit/config/method binding")
+            raise ValueError(
+                f"{spec.variant} matrix plan task lost its schema/model/commit binding"
+            )
         task_index[str(task_key)] = task
     if plan.get("deployable_transfer_count") != len(task_index):
         raise ValueError(f"{spec.variant} matrix plan task count mismatch")
@@ -395,8 +467,51 @@ def _validate_child_run_binding(
     manifest = _read_json_object(manifest_path, artifact=f"{spec.variant} child manifest")
     if manifest.get("schema_version") != 1 or manifest.get("plan_hash") != claimed_plan_hash:
         raise ValueError(f"{spec.variant} child manifest lost its matrix-plan binding")
-    for name in ("per_transfer.csv", "per_block.csv", "full_matrix_plan.json"):
+    registered = ["per_transfer.csv", "per_block.csv", "full_matrix_plan.json"]
+    if frozen_contract is not None:
+        registered.extend(["model_metadata.json", "model_freeze_manifest.json"])
+    for name in registered:
         _validate_registered_child_file(run_root, manifest, name)
+    if frozen_contract is not None:
+        model_metadata = _read_json_object(
+            run_root / "model_metadata.json",
+            artifact=f"{spec.variant} child model metadata",
+        )
+        model_snapshot = _read_json_object(
+            run_root / "model_freeze_manifest.json",
+            artifact=f"{spec.variant} child model snapshot",
+        )
+        if model_snapshot.get("model_bindings") != model_metadata:
+            raise ValueError(f"{spec.variant} child model snapshot differs from metadata")
+        method_bindings = model_metadata.get("method_binding_hashes")
+        expected_map = frozen_contract["expected_runtime_method_binding_hashes"]
+        expected_binding = expected_map.get(  # type: ignore[union-attr]
+            f"{spec.model_source}:{spec.runtime_method}"
+        )
+        task_bindings = {task.get("model_binding_hash") for task in task_index.values()}
+        if (
+            not _is_sha256(expected_binding)
+            or not isinstance(method_bindings, dict)
+            or method_bindings != {spec.runtime_method: expected_binding}
+            or task_bindings != {expected_binding}
+        ):
+            raise ValueError(f"{spec.variant} child method binding differs from campaign freeze")
+        source = model_metadata.get(spec.model_source)
+        if not isinstance(source, dict):
+            raise ValueError(f"{spec.variant} child omitted its {spec.model_source} model source")
+        expected_source_hash = frozen_contract[
+            f"{spec.model_source}_policy_artifact_binding_hash"
+        ]
+        expected_ood_hash = frozen_contract[
+            f"{spec.model_source}_ood_artifact_binding_hash"
+        ]
+        if (
+            source.get("hash") != expected_source_hash
+            or model_metadata.get("ood_hash") != expected_ood_hash
+            or source.get("state")
+            != [frozen_contract["state_schema_hash"], frozen_contract["state_stats_hash"]]
+        ):
+            raise ValueError(f"{spec.variant} child model/freeze/OOD source binding mismatch")
     return task_index
 
 
@@ -434,11 +549,21 @@ def _require_exact_row_binding(
         "global_index",
         "method",
         "config_hash",
+        "model_binding_hash",
+        "action_schema_hash",
+        "state_schema_hash",
+        "state_stats_hash",
     ):
         if field not in row or str(row[field]) != str(task.get(field)):
             raise ValueError(
                 f"{spec.variant} {artifact} conflicts with planned task field {field}"
             )
+    if row.get("action_schema_hash") != ActionCodec().schema_hash:
+        raise ValueError(f"{spec.variant} {artifact} is not bound to the current action schema")
+    if row.get("state_schema_hash") != StateBuilder().schema_hash:
+        raise ValueError(f"{spec.variant} {artifact} is not bound to the current state schema")
+    if row.get("reward_schema_hash") != DURATION_REWARD_SCHEMA_HASH:
+        raise ValueError(f"{spec.variant} {artifact} is not bound to the current reward schema")
 
 
 def _validate_complete_schedule_coverage(
@@ -466,6 +591,225 @@ def _validate_complete_schedule_coverage(
             f"expected={len(expected)} observed={len(transfers)} "
             f"missing={len(missing)} unexpected={len(unexpected)} duplicates={len(duplicates)}"
         )
+
+
+def _validate_no_safety_plan_security_binding(
+    plan: Mapping[str, object],
+) -> dict[str, object]:
+    """Reconstruct the isolated policy projection frozen by the No-Safety plan."""
+
+    if (
+        plan.get("execution_class") != NO_SAFETY_EXECUTION_CLASS
+        or plan.get("result_class") != COUNTERFACTUAL_RESULT_CLASS
+        or plan.get("transport_dimension") != NO_SAFETY_TRANSPORT_DIMENSION
+        or plan.get("real_protocol_execution") is not False
+        or plan.get("real_security_event_measurement") != REAL_SECURITY_STATUS
+        or plan.get("projection_class") != NO_SAFETY_PROJECTION_CLASS
+        or plan.get("transport_evidence") != NO_SAFETY_TRANSPORT_EVIDENCE
+    ):
+        raise ValueError("No-Safety-Mask plan execution/security provenance is invalid")
+
+    source_raw = plan.get("source_security_policy")
+    projected_raw = plan.get("surrogate_security_policy")
+    source_path_raw = plan.get("project_config_source")
+    if (
+        not isinstance(source_raw, dict)
+        or not isinstance(projected_raw, dict)
+        or not isinstance(source_path_raw, str)
+        or not source_path_raw
+    ):
+        raise ValueError("No-Safety-Mask plan omitted its frozen security-policy provenance")
+    source_path = Path(source_path_raw)
+    if not source_path.is_absolute() or not source_path.is_file():
+        raise ValueError("No-Safety-Mask project configuration source is unavailable")
+    if plan.get("project_config_source_sha256") != sha256_file(source_path):
+        raise ValueError("No-Safety-Mask project configuration source hash mismatch")
+    try:
+        project = load_project_config(source_path)
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError("No-Safety-Mask project configuration is invalid") from exc
+
+    source_policy = project.security_policy
+    source_policy_dict = source_policy.to_dict()
+    projected_policy = SecurityPolicy(
+        name=f"{source_policy.name}:surrogate-application-projection",
+        required_combined=source_policy.required_application,
+        required_application=source_policy.required_application,
+        allowed_application_profiles=source_policy.allowed_application_profiles,
+        allowed_transport_profiles=frozenset({TransportSecurityProfile.NONE}),
+        allow_test_crypto=source_policy.allow_test_crypto,
+    )
+    projected_policy_dict = projected_policy.to_dict()
+    if (
+        plan.get("project_config_hash_domain") != PROJECT_CONFIG_HASH_DOMAIN
+        or plan.get("project_config_hash")
+        != _domain_hash(PROJECT_CONFIG_HASH_DOMAIN, project.to_dict())
+        or source_raw != source_policy_dict
+        or plan.get("source_security_policy_hash_domain")
+        != SOURCE_SECURITY_POLICY_HASH_DOMAIN
+        or plan.get("source_security_policy_hash")
+        != _domain_hash(SOURCE_SECURITY_POLICY_HASH_DOMAIN, source_policy_dict)
+        or projected_raw != projected_policy_dict
+        or plan.get("surrogate_security_policy_hash_domain")
+        != SURROGATE_SECURITY_POLICY_HASH_DOMAIN
+        or plan.get("surrogate_security_policy_hash")
+        != _domain_hash(SURROGATE_SECURITY_POLICY_HASH_DOMAIN, projected_policy_dict)
+    ):
+        raise ValueError("No-Safety-Mask plan security-policy hash/projection mismatch")
+    return {
+        "project_config_hash": plan["project_config_hash"],
+        "source_security_policy_hash": plan["source_security_policy_hash"],
+        "surrogate_security_policy_hash": plan["surrogate_security_policy_hash"],
+        "security_policy_projection_class": plan["projection_class"],
+    }
+
+
+def _validate_no_safety_artifacts(
+    root: Path,
+    spec: AblationSpec,
+    *,
+    frozen_contract: Mapping[str, object],
+    execution_commit: str,
+    training_commit: str,
+) -> dict[str, object]:
+    surrogate_root = root / "surrogate_runs" / "no_safety_mask"
+    plan_path = surrogate_root / "plan.json"
+    manifest_path = surrogate_root / "manifest.json"
+    plan = _read_json_object(plan_path, artifact="No-Safety-Mask plan")
+    unsigned_plan = dict(plan)
+    supplied_plan_hash = unsigned_plan.pop("plan_hash", None)
+    if (
+        plan.get("schema_version") != 2
+        or supplied_plan_hash != _domain_hash(NO_SAFETY_PLAN_HASH_DOMAIN, unsigned_plan)
+        or plan.get("ablation_spec") != spec.to_dict()
+        or plan.get("candidate_model_hash")
+        != frozen_contract["cql_primary_model_sha256"]
+        or plan.get("model_freeze_manifest_hash")
+        != frozen_contract["cql_model_freeze_manifest_hash"]
+        or plan.get("ood_detector_hash") != frozen_contract["cql_ood_detector_hash"]
+        or plan.get("execution_git_commit") != execution_commit
+        or plan.get("training_git_commit") != training_commit
+    ):
+        raise ValueError("No-Safety-Mask plan hash/model/spec binding mismatch")
+    security_binding = _validate_no_safety_plan_security_binding(plan)
+    episodes = plan.get("episodes")
+    if (
+        not isinstance(episodes, list)
+        or not episodes
+        or plan.get("episode_count") != len(episodes)
+        or len({str(row.get("episode_key")) for row in episodes if isinstance(row, dict)})
+        != len(episodes)
+    ):
+        raise ValueError("No-Safety-Mask plan episodes are malformed")
+    episode_keys = {str(row["episode_key"]) for row in episodes}  # type: ignore[index]
+
+    manifest = _read_json_object(manifest_path, artifact="No-Safety-Mask manifest")
+    expected_names = {
+        "plan.json",
+        "no_safety_mask_per_transfer.csv",
+        "no_safety_mask_per_block.csv",
+        "no_safety_mask_failed_conditions.csv",
+        "no_safety_mask_attempts.csv",
+        "no_safety_mask_summary.json",
+    }
+    outputs = manifest.get("outputs")
+    if not isinstance(outputs, dict) or set(outputs) != expected_names:
+        raise ValueError("No-Safety-Mask manifest output inventory is incomplete")
+    for name in expected_names:
+        path = surrogate_root / name
+        registration = outputs.get(name)
+        if (
+            not path.is_file()
+            or not isinstance(registration, dict)
+            or registration.get("sha256") != sha256_file(path)
+            or registration.get("bytes") != path.stat().st_size
+        ):
+            raise ValueError(f"No-Safety-Mask output hash/size mismatch: {name}")
+    summary = _read_json_object(
+        surrogate_root / "no_safety_mask_summary.json",
+        artifact="No-Safety-Mask summary",
+    )
+    if manifest != {
+        **summary,
+        "manifest_status": manifest.get("manifest_status"),
+        "outputs": outputs,
+    }:
+        raise ValueError("No-Safety-Mask manifest differs from its registered summary")
+    if (
+        summary.get("plan_hash") != supplied_plan_hash
+        or summary.get("plan_sha256") != sha256_file(plan_path)
+        or summary.get("ablation_spec_hash") != spec.canonical_hash
+        or summary.get("result_class") != plan["result_class"]
+        or summary.get("counterfactual_only") is not True
+        or summary.get("real_protocol_executed")
+        is not plan["real_protocol_execution"]
+        or summary.get("real_security_event_measurement")
+        != plan["real_security_event_measurement"]
+        or summary.get("candidate_model_hash")
+        != frozen_contract["cql_primary_model_sha256"]
+        or summary.get("model_freeze_manifest_hash")
+        != frozen_contract["cql_model_freeze_manifest_hash"]
+        or summary.get("ood_detector_hash") != frozen_contract["cql_ood_detector_hash"]
+        or any(summary.get(name) != value for name, value in security_binding.items())
+    ):
+        raise ValueError("No-Safety-Mask summary is mislabeled or model-unbound")
+
+    transfers = _read_rows(surrogate_root / "no_safety_mask_per_transfer.csv")
+    blocks = _read_rows(surrogate_root / "no_safety_mask_per_block.csv")
+    common_expected = {
+        "ablation_spec_hash": spec.canonical_hash,
+        "ablation_variant": spec.variant,
+        "ablation_reference": spec.reference,
+        "candidate_model_hash": frozen_contract["cql_primary_model_sha256"],
+        "model_freeze_manifest_hash": frozen_contract[
+            "cql_model_freeze_manifest_hash"
+        ],
+        "ood_detector_hash": frozen_contract["cql_ood_detector_hash"],
+        "action_schema_hash": frozen_contract["action_schema_hash"],
+        "state_schema_hash": frozen_contract["state_schema_hash"],
+        "state_stats_hash": frozen_contract["state_stats_hash"],
+        "reward_schema_hash": frozen_contract["cql_model_reward_schema_hash"],
+        **security_binding,
+    }
+    for artifact, rows in (("transfer", transfers), ("block", blocks)):
+        for row in rows:
+            if (
+                row.get("plan_hash") != supplied_plan_hash
+                or row.get("episode_key") not in episode_keys
+                or any(row.get(name) != value for name, value in common_expected.items())
+                or row.get("result_class") != plan["result_class"]
+                or str(row.get("counterfactual_only", "")).lower()
+                not in {"true", "1"}
+                or str(row.get("real_protocol_executed", "")).lower()
+                != str(plan["real_protocol_execution"]).lower()
+                or row.get("real_security_event_measurement")
+                != plan["real_security_event_measurement"]
+                or row.get("transport") != "none_surrogate"
+            ):
+                raise ValueError(
+                    f"No-Safety-Mask {artifact} row lost plan/schema/model binding"
+                )
+            if artifact == "block" and (
+                not _is_sha256(row.get("base_action_mask_hash"))
+                or not _is_sha256(row.get("effective_action_mask_hash"))
+            ):
+                raise ValueError("No-Safety-Mask block omitted action-mask hashes")
+    completed = sum(
+        str(row.get("completed", "")).lower() in {"true", "1"} for row in transfers
+    )
+    unsafe = sum(
+        str(row.get("counterfactual_unsafe_proposal", "")).lower() in {"true", "1"}
+        for row in blocks
+    )
+    if (
+        len(transfers) != len(episodes)
+        or set(row.get("episode_key") for row in transfers) != episode_keys
+        or int(summary.get("completed_episodes", -1)) != completed
+        or int(summary.get("proposal_count", -1)) != len(blocks)
+        or int(summary.get("counterfactual_unsafe_proposal_count", -1)) != unsafe
+    ):
+        raise ValueError("No-Safety-Mask summary counts differ from registered rows")
+    return manifest
 
 
 def collate_ablation_artifacts(
@@ -515,6 +859,7 @@ def collate_ablation_artifacts(
     schedule, schedule_index = _load_balanced_schedule(root, specs)
     if require_complete_evidence and schedule is None:
         raise ValueError("completed ablation campaign omitted its frozen execution schedule")
+    frozen_contract: Mapping[str, object] | None = None
     if plan_manifest is not None:
         if (
             plan_manifest.get("execution_git_commit") != execution_commit
@@ -529,6 +874,55 @@ def collate_ablation_artifacts(
             != sha256_file(root / "real_execution_schedule.json")
         ):
             raise ValueError("ablation plan manifest conflicts with schedule bindings")
+        raw_contract = plan_manifest.get("frozen_model_contract")
+        if raw_contract is not None:
+            if not isinstance(raw_contract, dict):
+                raise ValueError("ablation plan frozen model contract is malformed")
+            expected_current = {
+                "action_schema_hash": ActionCodec().schema_hash,
+                "state_schema_hash": StateBuilder().schema_hash,
+                "cql_model_reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
+                "runtime_transition_reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
+            }
+            if (
+                any(raw_contract.get(name) != value for name, value in expected_current.items())
+                or not _is_sha256(raw_contract.get("state_stats_hash"))
+                or not _is_sha256(raw_contract.get("ppo_model_reward_schema_hash"))
+                or any(
+                    not _is_sha256(raw_contract.get(name))
+                    for name in (
+                        "ppo_primary_model_sha256",
+                        "cql_primary_model_sha256",
+                        "ppo_model_freeze_manifest_hash",
+                        "cql_model_freeze_manifest_hash",
+                        "ppo_ood_detector_hash",
+                        "cql_ood_detector_hash",
+                        "ppo_policy_artifact_binding_hash",
+                        "cql_policy_artifact_binding_hash",
+                        "ppo_ood_artifact_binding_hash",
+                        "cql_ood_artifact_binding_hash",
+                    )
+                )
+            ):
+                raise ValueError("ablation plan is not bound to the current frozen model contract")
+            method_bindings = raw_contract.get("expected_runtime_method_binding_hashes")
+            if (
+                not isinstance(method_bindings, dict)
+                or set(method_bindings) != {
+                    "ppo:Guarded", "cql:Guarded", "cql:OfflineQ",
+                }
+                or not all(_is_sha256(value) for value in method_bindings.values())
+            ):
+                raise ValueError("ablation plan runtime method bindings are malformed")
+            freeze_hashes = plan_manifest.get("model_freeze_manifest_hashes")
+            if freeze_hashes != {
+                "ppo": raw_contract["ppo_model_freeze_manifest_hash"],
+                "cql": raw_contract["cql_model_freeze_manifest_hash"],
+            }:
+                raise ValueError("ablation plan model freeze hashes conflict with preflight")
+            frozen_contract = raw_contract
+        elif require_complete_evidence:
+            raise ValueError("completed ablation campaign omitted its frozen model contract")
     transfers: list[dict[str, object]] = []
     blocks: list[dict[str, object]] = []
     child_bindings: dict[str, dict[str, object]] = {}
@@ -542,6 +936,7 @@ def collate_ablation_artifacts(
             spec,
             execution_commit=execution_commit,
             require_present=require_complete_evidence,
+            frozen_contract=frozen_contract,
         )
         if task_index is None:
             continue
@@ -641,6 +1036,19 @@ def collate_ablation_artifacts(
         if len(identities) > 1:
             raise ValueError(f"ablation rows mix incompatible {field} identities")
         schema_bindings[field] = None if not identities else next(iter(identities))
+    if frozen_contract is not None and any(
+        schema_bindings[field] != expected
+        for field, expected in (
+            ("action_schema_hash", frozen_contract["action_schema_hash"]),
+            ("state_schema_hash", frozen_contract["state_schema_hash"]),
+            ("state_stats_hash", frozen_contract["state_stats_hash"]),
+            (
+                "reward_schema_hash",
+                frozen_contract["runtime_transition_reward_schema_hash"],
+            ),
+        )
+    ):
+        raise ValueError("ablation rows conflict with the campaign frozen model contract")
     transfers.sort(key=lambda row: (_pair_key(row), str(row["ablation_variant"])))
     blocks.sort(
         key=lambda row: (
@@ -782,19 +1190,29 @@ def collate_ablation_artifacts(
     no_safety_path = root / "surrogate_runs" / "no_safety_mask" / "manifest.json"
     no_safety: dict[str, object] | None = None
     if no_safety_path.is_file():
-        raw_no_safety = json.loads(no_safety_path.read_text(encoding="utf-8"))
         no_safety_spec = spec_by_variant.get("No-Safety-Mask")
-        if (
-            not isinstance(raw_no_safety, dict)
-            or no_safety_spec is None
-            or raw_no_safety.get("ablation_spec_hash") != no_safety_spec.canonical_hash
-            or raw_no_safety.get("result_class") != "surrogate_counterfactual_policy_probe"
-            or raw_no_safety.get("real_protocol_executed") is not False
-            or raw_no_safety.get("real_security_event_measurement")
-            != "not_applicable_no_real_transport"
-        ):
+        if no_safety_spec is None:
             raise ValueError("No-Safety-Mask surrogate manifest is mislabeled or unbound")
-        no_safety = raw_no_safety
+        if frozen_contract is not None:
+            no_safety = _validate_no_safety_artifacts(
+                root,
+                no_safety_spec,
+                frozen_contract=frozen_contract,
+                execution_commit=execution_commit,
+                training_commit=training_model_commits["cql"],
+            )
+        else:
+            raw_no_safety = json.loads(no_safety_path.read_text(encoding="utf-8"))
+            if (
+                not isinstance(raw_no_safety, dict)
+                or raw_no_safety.get("ablation_spec_hash") != no_safety_spec.canonical_hash
+                or raw_no_safety.get("result_class") != "surrogate_counterfactual_policy_probe"
+                or raw_no_safety.get("real_protocol_executed") is not False
+                or raw_no_safety.get("real_security_event_measurement")
+                != "not_applicable_no_real_transport"
+            ):
+                raise ValueError("No-Safety-Mask surrogate manifest is mislabeled or unbound")
+            no_safety = raw_no_safety
     if require_complete_evidence and (
         no_safety is None or no_safety.get("manifest_status") != "complete"
     ):

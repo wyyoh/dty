@@ -768,6 +768,7 @@ def _run_condition(
     compressibility, entropy = CONTENT_PARAMETERS[content]
     backend = SurrogateBackend(
         profile,
+        transport_name={"tls": "tcp_tls13", "quic": "quic_v1_tls13"}[transport],
         fragment_calibration=oracle_config.fragment_calibration(transport),
         transport_config=oracle_config.transport,
         compute_calibration=oracle_config.compute,
@@ -833,6 +834,12 @@ def _run_condition(
             preview = backend.preview(request)
             previews.append((action_id, preview))
             action = env.codec.decode(action_id)
+            preview_audit_metrics = json.dumps(
+                dict(preview.simulator_audit_metrics),
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             candidate_payload = {
                 "action_id": action_id,
                 "duration_s": preview.duration_s,
@@ -844,6 +851,7 @@ def _run_condition(
             candidate_rows.append({
                 **common,
                 "block_id": block_id,
+                "preview_boundary_block_id": preview.snapshot.block_id,
                 "state_hash": state_hash,
                 "action_mask_hash": mask_hash,
                 "legal_action_count": len(legal_ids),
@@ -857,6 +865,7 @@ def _run_condition(
                 "preview_loss_rate": preview.snapshot.loss_rate,
                 "preview_retransmissions": preview.snapshot.retransmissions,
                 "preview_timeout_count": preview.snapshot.timeout_count,
+                "simulator_audit_metrics": preview_audit_metrics,
                 "selected": False,
             })
         selected_id, selected_preview = min(
@@ -883,9 +892,16 @@ def _run_condition(
             raise RuntimeError("Oracle preview and committed surrogate branch differ")
         action = env.codec.decode(selected_id)
         snapshot = info["snapshot"]
+        boundary_block_id = int(snapshot["block_id"])
+        if boundary_block_id != block_id + 1:
+            raise RuntimeError("Oracle outcome snapshot violated the block-boundary contract")
+        simulator_audit_metrics = dict(info["simulator_audit_metrics"])
+        if simulator_audit_metrics != dict(selected_preview.simulator_audit_metrics):
+            raise RuntimeError("Oracle preview and committed simulator audit evidence differ")
         block_rows.append({
             **common,
             "block_id": block_id,
+            "boundary_block_id": boundary_block_id,
             "state_hash": state_hash,
             "action_mask_hash": mask_hash,
             "candidate_set_hash": candidate_set_hash,
@@ -908,6 +924,12 @@ def _run_condition(
             "loss_rate": snapshot["loss_rate"],
             "retransmissions": snapshot["retransmissions"],
             "timeout_count": snapshot["timeout_count"],
+            "simulator_audit_metrics": json.dumps(
+                simulator_audit_metrics,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
             "profile_time_s": float(info["elapsed_s"]),
         })
         total_wire_bytes += int(info["wire_bytes"])

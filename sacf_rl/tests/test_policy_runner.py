@@ -10,7 +10,7 @@ from sacf_rl.control_plane.baselines import load_baselines
 from sacf_rl.control_plane.policy_runner import PolicyRunner
 from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.safety import SafetyShield
-from sacf_rl.control_plane.state import StateBuilder
+from sacf_rl.control_plane.state import FEATURE_NAMES, StateBuilder
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
 from sacf_rl.data_plane.protocol import BlockReceipt, PROTOCOL_VERSION
 from sacf_rl.experiments.protocol_session import BlockSessionRecord
@@ -197,6 +197,171 @@ def test_real_guarded_session_forwards_guard_events_to_registry_coordinator() ->
     observe(BlockSessionRecord(0, config, 1, 2, 0.001, 1, receipt, {}))
     assert events
     assert builder.guard_registry_events[0]["rolled_back"] is False
+
+
+def test_real_session_keeps_non_equivalent_host_metrics_out_of_learning_state(
+    monkeypatch,
+) -> None:
+    class FakeMemoryInfo:
+        rss = 384 * 1024 * 1024
+
+    class FakeProcess:
+        @staticmethod
+        def memory_info():
+            return FakeMemoryInfo()
+
+    monkeypatch.setattr(
+        "sacf_rl.experiments.real_policy.psutil.cpu_percent",
+        lambda *, interval: 73.5,
+    )
+    monkeypatch.setattr(
+        "sacf_rl.experiments.real_policy.psutil.Process",
+        lambda: FakeProcess(),
+    )
+    state_builder = StateBuilder().freeze()
+    baseline_path = Path(__file__).resolve().parents[1] / "configs" / "baselines.yaml"
+    builder = RealPolicySessionBuilder(
+        method="FCST",
+        source_size=1,
+        superblock_size=1048576,
+        compressibility=0.5,
+        entropy_bits=5.0,
+        seed=17,
+        backend="tcp_tls13_netem",
+        transport_name="tcp_tls13",
+        security_policy=SecurityPolicy.application_only_test(),
+        baseline_config_path=baseline_path,
+        state_builder=state_builder,
+        episode_id="real-telemetry-semantics",
+        scenario_id="real-telemetry-semantics-scenario",
+    )
+    decide, observe = builder.create(
+        TransportSecurityEvidence.none("real-telemetry-semantics-test"),
+        {},
+    )
+    config = decide(0, b"x")
+    receipt = BlockReceipt(
+        PROTOCOL_VERSION,
+        "1" * 32,
+        0,
+        config.config_version,
+        True,
+        1,
+        250_000,
+        hashlib.sha256(b"x").hexdigest(),
+        "",
+    )
+    observe(BlockSessionRecord(0, config, 1, 12_500_000_001, 12.5, 1, receipt, {}))
+
+    outcome = builder.outcome_snapshots[0]
+    assert outcome.app_feedback_delay_ms is None
+    assert outcome.cpu_percent is None
+    assert outcome.memory_mib is None
+    assert builder.runtime_audit_metrics == [
+        {
+            "block_id": 0,
+            "receiver_confirmed_block_duration_s": 12.5,
+            "host_cpu_percent": 73.5,
+            "process_rss_mib": 384.0,
+            "native_retransmissions_total": None,
+            "retransmissions_delta": None,
+            "retransmission_to_framed_packet_ratio": None,
+            "learning_state_exclusions": [
+                "app_feedback_delay_ms",
+                "cpu_percent",
+                "memory_mib",
+            ],
+        }
+    ]
+    assert builder.policy is not None
+    transition = builder.policy.transitions[0]
+    assert transition.duration_s == 12.5
+    assert transition.reward == -12.5
+    assert "app_feedback_delay_s" not in FEATURE_NAMES
+    assert "cpu_fraction" not in FEATURE_NAMES
+    assert "log_memory_mib" not in FEATURE_NAMES
+
+
+def test_real_tcp_snapshot_uses_retransmission_deltas_and_keeps_native_rates_distinct() -> None:
+    state_builder = StateBuilder().freeze()
+    baseline_path = Path(__file__).resolve().parents[1] / "configs" / "baselines.yaml"
+    builder = RealPolicySessionBuilder(
+        method="FCST",
+        source_size=6 * 1048576,
+        superblock_size=1048576,
+        compressibility=0.5,
+        entropy_bits=5.0,
+        seed=17,
+        backend="tcp_tls13_netem",
+        transport_name="tcp_tls13",
+        security_policy=SecurityPolicy.application_only_test(),
+        baseline_config_path=baseline_path,
+        state_builder=state_builder,
+        episode_id="real-retransmission-delta",
+        scenario_id="real-retransmission-delta-scenario",
+    )
+    decide, observe = builder.create(
+        TransportSecurityEvidence.none("real-retransmission-delta-test"),
+        {
+            "retransmissions": 10,
+            "delivery_rate_bps": 999_999,
+            "srtt_ms": 77,
+            "cwnd_bytes": 88_000,
+        },
+    )
+    assert builder.initial_snapshot is not None
+    assert builder.initial_snapshot.retransmissions is None
+    assert builder.initial_snapshot.bandwidth_estimate_bps is None
+    assert builder.initial_snapshot.srtt_ms is None
+    assert builder.initial_snapshot.cwnd_bytes is None
+    assert builder.initial_transport_metrics["delivery_rate_bps"] == 999_999
+
+    totals = (12, None, 15, 18, 1, 4)
+    expected_deltas = (2, None, None, 3, None, 3)
+    for block_id, (total, expected_delta) in enumerate(zip(totals, expected_deltas, strict=True)):
+        config = decide(block_id, b"x")
+        receipt = BlockReceipt(
+            PROTOCOL_VERSION,
+            "1" * 32,
+            block_id,
+            config.config_version,
+            True,
+            1,
+            1,
+            hashlib.sha256(b"x").hexdigest(),
+            "",
+        )
+        observe(
+            BlockSessionRecord(
+                block_id,
+                config,
+                block_id * 10 + 1,
+                block_id * 10 + 2,
+                0.001,
+                1400,
+                receipt,
+                {
+                    **({} if total is None else {"retransmissions": total}),
+                    "delivery_rate_bps": 111_000 + block_id,
+                    "pacing_rate_bps": 222_000 + block_id,
+                    "bytes_in_flight": 333 + block_id,
+                    "srtt_ms": 40,
+                    "min_rtt_ms": 20,
+                    "rttvar_ms": 5,
+                    "cwnd_bytes": 14_000,
+                },
+            )
+        )
+        snapshot_value = builder.outcome_snapshots[-1]
+        assert snapshot_value.retransmissions == expected_delta
+        assert snapshot_value.bandwidth_estimate_bps is None
+        assert snapshot_value.delivery_rate_bps == 111_000 + block_id
+        assert snapshot_value.pacing_rate_bps == 222_000 + block_id
+        assert snapshot_value.bytes_in_flight == 333 + block_id
+
+    assert [
+        row["native_retransmissions_total"] for row in builder.runtime_audit_metrics
+    ] == list(totals)
 
 
 def test_successful_registry_rollback_latches_current_guarded_session_to_baseline() -> None:

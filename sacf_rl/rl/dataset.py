@@ -98,12 +98,19 @@ def collect_teacher_dataset(
                 next_observation, reward, terminated, truncated, info = env.step(action)
                 if truncated:
                     raise RuntimeError("teacher collection does not permit truncated episodes")
+                executed_block_id = int(snapshot.block_id)
+                boundary_block_id = int(info["snapshot"]["block_id"])
+                if boundary_block_id != executed_block_id + 1:
+                    raise RuntimeError("teacher outcome violated the block-boundary contract")
                 record = TeacherRecord(
                     version=TEACHER_DATASET_VERSION,
                     episode=episode,
                     seed=episode_seed,
                     network_profile=env.network_profile.name,
-                    block_id=int(info["snapshot"]["block_id"]),
+                    # TeacherRecord.block_id identifies the action's executed
+                    # superblock.  The outcome snapshot is the next decision
+                    # boundary and is therefore exactly one greater.
+                    block_id=executed_block_id,
                     observation=observation.astype(np.float32).tolist(),
                     action_mask=mask.tolist(),
                     teacher_action_id=action,
@@ -166,4 +173,3 @@ def load_teacher_dataset(path: str | Path) -> list[TeacherRecord]:
     if len(action_hashes) != 1 or len(state_hashes) != 1:
         raise ValueError("teacher dataset mixes incompatible schemas")
     return records
-

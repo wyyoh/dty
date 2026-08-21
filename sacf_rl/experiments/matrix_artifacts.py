@@ -20,7 +20,11 @@ from typing import Iterable, Mapping
 import psutil
 
 from sacf_rl.common.hashing import sha256_file
-from sacf_rl.experiments.matrix_plan import canonical_json_bytes, domain_hash
+from sacf_rl.experiments.matrix_plan import (
+    canonical_json_bytes,
+    domain_hash,
+    validate_timeout_s,
+)
 
 
 ATTEMPT_SCHEMA_VERSION = 1
@@ -349,6 +353,18 @@ class AttemptJournal:
         path = attempt_dir / "attempt.json"
         if path.exists():
             raise FileExistsError(path)
+        task_timeout = task.get("timeout_s")
+        transfer_timeout = transfer.get("timeout_s")
+        if task_timeout is not None or transfer_timeout is not None:
+            frozen_timeout_s = validate_timeout_s(
+                task_timeout,
+                label="task timeout_s",
+            )
+            if validate_timeout_s(
+                transfer_timeout,
+                label="transfer timeout_s",
+            ) != frozen_timeout_s:
+                raise ValueError("transfer timeout_s differs from its frozen task binding")
         record: dict[str, object] = {
             "schema_version": ATTEMPT_SCHEMA_VERSION,
             "created_utc": utc_now(),
@@ -460,6 +476,21 @@ class AttemptJournal:
 
     def register_files(self, paths: Iterable[Path], **metadata: object) -> None:
         manifest = self._load_manifest()
+        if "timeout_s" in metadata:
+            frozen_timeout_s = validate_timeout_s(
+                metadata["timeout_s"],
+                label="manifest timeout_s",
+            )
+            existing_timeout = manifest.get("timeout_s")
+            if (
+                existing_timeout is not None
+                and validate_timeout_s(
+                    existing_timeout,
+                    label="existing manifest timeout_s",
+                ) != frozen_timeout_s
+            ):
+                raise RuntimeError("manifest timeout_s differs from its frozen binding")
+            metadata["timeout_s"] = frozen_timeout_s
         files = dict(manifest.get("files", {}))
         for path in paths:
             if path.is_file():
@@ -527,12 +558,16 @@ class AttemptJournal:
 
     @staticmethod
     def _failure_index_row(record: Mapping[str, object]) -> dict[str, object]:
-        return {
+        row = {
             "task": record["task"],
             "attempt_number": record["attempt_number"],
             "transfer": record["transfer"],
             "record_hash": record["record_hash"],
         }
+        task = dict(record["task"])  # type: ignore[arg-type]
+        if task.get("timeout_s") is not None:
+            row["timeout_s"] = task["timeout_s"]
+        return row
 
     def _attempt_index_row(
         self,

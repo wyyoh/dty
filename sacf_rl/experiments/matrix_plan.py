@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 from typing import Iterable, Mapping, Sequence
 
 
@@ -107,6 +108,17 @@ def stable_task_key(payload: Mapping[str, object]) -> str:
     return domain_hash(TASK_HASH_DOMAIN, dict(payload))
 
 
+def validate_timeout_s(value: object, *, label: str = "timeout_s") -> float:
+    """Return the canonical positive finite timeout used by immutable plans."""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite positive number")
+    timeout_s = float(value)
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"{label} must be a finite positive number")
+    return timeout_s
+
+
 def build_matrix_plan(
     conditions: Sequence[ConditionSpec],
     *,
@@ -121,10 +133,12 @@ def build_matrix_plan(
     method_state_schema_hashes: Mapping[str, str] | None = None,
     method_state_stats_hashes: Mapping[str, str] | None = None,
     method_authorization_hashes: Mapping[str, str | None] | None = None,
+    timeout_s: float = 300.0,
 ) -> dict[str, object]:
     """Build the complete physical-transfer plan and a separate Oracle plan."""
 
     method_values = tuple(methods)
+    frozen_timeout_s = validate_timeout_s(timeout_s)
     if not _is_hash(git_commit, 40):
         raise ValueError("git_commit must be a lowercase 40-character SHA-1")
     for name, value in (
@@ -182,6 +196,7 @@ def build_matrix_plan(
                 "state_schema_hash": method_schemas[method],
                 "state_stats_hash": method_stats[method],
                 "candidate_evaluation_authorization_hash": method_authorizations[method],
+                "timeout_s": frozen_timeout_s,
             }
             tasks.append({
                 **condition_fields,
@@ -197,6 +212,7 @@ def build_matrix_plan(
                 "state_schema_hash": method_schemas[method],
                 "state_stats_hash": method_stats[method],
                 "candidate_evaluation_authorization_hash": method_authorizations[method],
+                "timeout_s": frozen_timeout_s,
             })
         analysis_payload = {
             "git_commit": git_commit,
@@ -227,6 +243,7 @@ def build_matrix_plan(
         "platform_class_required": "WSL2_or_native_linux",
         "network_execution": "linux_netns_veth_tc_netem",
         "measurement_class": "controlled_emulation",
+        "timeout_s": frozen_timeout_s,
         "git_commit": git_commit,
         "config_hash": config_hash,
         "action_schema_hash": action_schema_hash,

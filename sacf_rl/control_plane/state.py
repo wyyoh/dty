@@ -13,43 +13,28 @@ import numpy as np
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
 
 
-STATE_SCHEMA_VERSION = 2
+# Version 3 deliberately contains only observations with the same decision-time
+# meaning in the surrogate and real protocol backends.  Richer transport and
+# runtime evidence remains available on ``TelemetrySnapshot`` for audit and
+# guard logic, but is not silently treated as a learning feature.
+STATE_SCHEMA_VERSION = 3
 FEATURE_NAMES = (
     "progress_ratio",
     "ack_ratio",
-    "log_goodput_bps",
-    "log_send_rate_bps",
-    "log_bandwidth_estimate_bps",
+    "log_previous_block_goodput_bps",
+    "log_previous_block_effective_framed_rate_bps",
     "srtt_s",
     "min_rtt_s",
     "rttvar_s",
-    "loss_rate",
-    "reorder_rate",
-    "duplicate_rate",
-    "log_retransmissions",
-    "log_timeout_count",
-    "log_pto_count",
     "transport_tcp_tls",
     "transport_quic_tls",
-    "backend_surrogate",
     "log_cwnd_bytes",
-    "log_bytes_in_flight",
-    "log_pacing_rate_bps",
-    "log_delivery_rate_bps",
-    "app_feedback_delay_s",
-    "queue_delay_s",
-    "cpu_fraction",
-    "log_memory_mib",
-    "log_compression_mbps",
-    "log_encryption_mbps",
-    "log_decryption_mbps",
     "entropy_fraction",
     "compressibility",
     "compression_id_fraction",
     "fragment_size_fraction",
     "crypto_security_fraction",
     "blocks_since_switch_fraction",
-    "failure_count_fraction",
 )
 
 
@@ -76,43 +61,23 @@ def _crypto_fraction(profile: str) -> float:
 
 def _features(snapshot: TelemetrySnapshot) -> tuple[np.ndarray, np.ndarray]:
     file_size = max(snapshot.file_size_bytes, 1)
-    failure_count = snapshot.authentication_failures + snapshot.decryption_failures + snapshot.decompression_failures
     raw: tuple[float | None, ...] = (
         _clip(snapshot.bytes_sent / file_size, 0, 1),
         _clip(snapshot.bytes_acked / max(snapshot.bytes_sent, 1), 0, 1),
         _log(snapshot.goodput_bps),
         _log(snapshot.send_rate_bps),
-        _log(snapshot.bandwidth_estimate_bps),
         _clip(None if snapshot.srtt_ms is None else snapshot.srtt_ms / 1000, 0, 10),
         _clip(None if snapshot.min_rtt_ms is None else snapshot.min_rtt_ms / 1000, 0, 10),
         _clip(None if snapshot.rttvar_ms is None else snapshot.rttvar_ms / 1000, 0, 10),
-        snapshot.loss_rate,
-        snapshot.reorder_rate,
-        snapshot.duplicate_rate,
-        _log(snapshot.retransmissions),
-        _log(snapshot.timeout_count),
-        _log(snapshot.pto_count),
         float("tcp" in snapshot.transport.lower() and "tls" in snapshot.transport.lower()),
         float("quic" in snapshot.transport.lower()),
-        float(snapshot.backend.lower() in {"surrogate", "simulation", "simulated"}),
         _log(snapshot.cwnd_bytes),
-        _log(snapshot.bytes_in_flight),
-        _log(snapshot.pacing_rate_bps),
-        _log(snapshot.delivery_rate_bps),
-        _clip(None if snapshot.app_feedback_delay_ms is None else snapshot.app_feedback_delay_ms / 1000, 0, 30),
-        _clip(None if snapshot.queue_delay_ms is None else snapshot.queue_delay_ms / 1000, 0, 30),
-        None if snapshot.cpu_percent is None else snapshot.cpu_percent / 100,
-        _log(snapshot.memory_mib),
-        _log(snapshot.compression_mbps),
-        _log(snapshot.encryption_mbps),
-        _log(snapshot.decryption_mbps),
         None if snapshot.content_entropy_bits is None else snapshot.content_entropy_bits / 8,
         snapshot.compressibility,
         snapshot.current_compression_id / 3,
         math.log2(max(snapshot.current_fragment_size, 4096) / 4096) / 10,
         _crypto_fraction(snapshot.current_crypto_profile),
         min(snapshot.blocks_since_switch / 8, 1),
-        min(failure_count / 4, 1),
     )
     missing = np.fromiter((value is None for value in raw), dtype=np.float32)
     values = np.fromiter((0.0 if value is None else float(value) for value in raw), dtype=np.float32)

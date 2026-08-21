@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import os
 from pathlib import Path
@@ -143,6 +144,8 @@ def test_wsl_full_dry_run_emits_exact_unexecuted_plan(tmp_path: Path) -> None:
     assert plan["scenario_count"] == 1_008
     assert len(plan["tasks"]) == 10_080
     assert len(plan["analysis_only"]) == 1_008
+    assert plan["timeout_s"] == 300.0
+    assert {task["timeout_s"] for task in plan["tasks"]} == {300.0}
     storage = json.loads((output / "storage_plan.json").read_text(encoding="utf-8"))
     assert storage["remaining_tasks"] == 10_080
     assert storage["serial_timeout_upper_bound_seconds"] == 10_080 * 300
@@ -159,12 +162,17 @@ def test_wsl_full_dry_run_emits_exact_unexecuted_plan(tmp_path: Path) -> None:
     assert plan["security_policy_hash"] == snapshot["security_policy_hash"]
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["planning_only"] is True
+    assert manifest["timeout_s"] == 300.0
     assert manifest["files"]["full_matrix_plan.json"]["sha256"] == sha256_file(
         output / "full_matrix_plan.json"
     )
     assert manifest["files"]["project_config_snapshot.json"]["sha256"] == sha256_file(
         output / "project_config_snapshot.json"
     )
+    selection = json.loads((output / "selection.json").read_text(encoding="utf-8"))
+    scope = json.loads((output / "selection_scope.json").read_text(encoding="utf-8"))
+    resolved = json.loads((output / "resolved_config.json").read_text(encoding="utf-8"))
+    assert selection["timeout_s"] == scope["timeout_s"] == resolved["timeout_s"] == 300.0
 
 
 def test_wsl_full_selectors_keep_full_identity_and_oracle_scenarios(tmp_path: Path) -> None:
@@ -206,6 +214,51 @@ def test_wsl_full_selectors_keep_full_identity_and_oracle_scenarios(tmp_path: Pa
     assert scope["selected_analysis_only_count"] == 16
     oracle = json.loads((output / "analysis_only_oracle_plan.json").read_text(encoding="utf-8"))
     assert len(oracle) == 16
+
+
+def test_resume_retry_rejects_timeout_change_before_topology_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sacf_rl.experiments import linux_netem_runner
+
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "git_state",
+        lambda _root: {
+            "commit": "c" * 40,
+            "branch": "fixture",
+            "dirty": False,
+            "porcelain": [],
+        },
+    )
+    output = tmp_path / "timeout-bound"
+    common = [
+        "--config", str(CONFIG_ROOT / "experiment_wsl_smoke.yaml"),
+        "--output", str(output),
+        "--only-profile", "stable_good",
+        "--only-transport", "tls",
+        "--only-method", "FCST",
+        "--only-size", "1",
+        "--only-content", "mixed",
+    ]
+    dry_result = run(build_parser().parse_args([*common, "--timeout-s", "300"]))
+    assert dry_result["status"] == "dry_run"
+
+    class ForbiddenTopology:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            raise AssertionError("topology execution began before timeout validation")
+
+    monkeypatch.setattr(linux_netem_runner, "LinuxNetemTopology", ForbiddenTopology)
+    with pytest.raises(RuntimeError, match="timeout"):
+        run(build_parser().parse_args([
+            *common,
+            "--timeout-s", "600",
+            "--apply",
+            "--resume",
+            "--retry-failed",
+        ]))
+    assert not (output / "per_transfer.csv").exists()
 
 
 def test_applied_runner_registers_effective_project_config_and_resume_rejects_change(
@@ -301,6 +354,7 @@ def test_applied_runner_registers_effective_project_config_and_resume_rejects_ch
         "--only-method", "FCST",
         "--only-size", "1",
         "--only-content", "mixed",
+        "--timeout-s", "300",
         "--bootstrap-replicates", "10",
     ]
     dry_run_arguments = [value for value in common if value != "--apply"]
@@ -343,6 +397,21 @@ def test_applied_runner_registers_effective_project_config_and_resume_rejects_ch
     assert binding["sha256"] == sha256_file(snapshot_path)
     assert manifest["project_config_hash"] == snapshot["project_config_hash"]
     assert manifest["security_policy_hash"] == snapshot["security_policy_hash"]
+    assert manifest["timeout_s"] == 300.0
+
+    with (output / "per_transfer.csv").open(
+        "r",
+        encoding="utf-8-sig",
+        newline="",
+    ) as stream:
+        transfer_rows = list(csv.DictReader(stream))
+    assert len(transfer_rows) == 1
+    assert float(transfer_rows[0]["timeout_s"]) == 300.0
+    failures = json.loads((output / "failures.json").read_text(encoding="utf-8"))
+    assert len(failures) == 1
+    assert failures[0]["timeout_s"] == 300.0
+    assert failures[0]["task"]["timeout_s"] == 300.0
+    assert failures[0]["transfer"]["timeout_s"] == 300.0
 
     finalization = finalize_full_run(output)
     assert finalization["finalization_status"] == "artifact_finalization_complete"

@@ -31,6 +31,7 @@ from sacf_rl.data_plane.models import TransportSecurityProfile
 from sacf_rl.experiments.experiment_config import CONTENT_PARAMETERS, load_experiment_config
 from sacf_rl.experiments.matrix_artifacts import atomic_write_csv
 from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH
+from sacf_rl.rl.backends import SurrogateBackend
 from sacf_rl.rl.env import SafeACFEnv
 from sacf_rl.rl.network import load_network_profiles
 from sacf_rl.security import SecurityPolicy
@@ -39,14 +40,18 @@ from sacf_rl.security import SecurityPolicy
 SURROGATE_BACKENDS = frozenset({"surrogate", "simulation", "simulated", "test_sandbox"})
 COUNTERFACTUAL_RESULT_CLASS = "surrogate_counterfactual_policy_probe"
 REAL_SECURITY_STATUS = "not_applicable_no_real_transport"
-PLAN_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-plan-v1"
-EPISODE_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-episode-v1"
+PLAN_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-plan-v2"
+EPISODE_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-episode-v2"
 ATTEMPT_HASH_DOMAIN = "sacf-no-safety-mask-surrogate-attempt-v1"
 PROJECT_CONFIG_HASH_DOMAIN = "sacf-project-config-snapshot-v1"
 SOURCE_SECURITY_POLICY_HASH_DOMAIN = "sacf-security-policy-v1"
 SURROGATE_SECURITY_POLICY_HASH_DOMAIN = (
     "sacf-no-safety-mask-application-policy-projection-v1"
 )
+TARGET_TRANSPORTS = {
+    "tls": "tcp_tls13",
+    "quic": "quic_v1_tls13",
+}
 
 
 class _FrozenSelector(Protocol):
@@ -76,6 +81,7 @@ def _condition_seed(
     base_seed: int,
     *,
     profile: str,
+    target_transport: str,
     file_size_mib: int,
     data_type: str,
     repetition: int,
@@ -85,6 +91,7 @@ def _condition_seed(
         {
             "base_seed": base_seed,
             "network_profile": profile,
+            "target_transport": target_transport,
             "file_size_mib": file_size_mib,
             "data_type": data_type,
             "repetition": repetition,
@@ -215,15 +222,17 @@ def build_no_safety_mask_plan(
     candidate_id: str,
     candidate_model_hash: str,
     model_freeze_manifest_hash: str,
+    ood_detector_hash: str,
     execution_git_commit: str,
     training_git_commit: str,
     project_config_path: str | Path | None = None,
     only_profiles: Sequence[str] | None = None,
+    only_transports: Sequence[str] | None = None,
     only_sizes: Sequence[int] | None = None,
     only_contents: Sequence[str] | None = None,
     only_repetitions: Sequence[int] | None = None,
 ) -> dict[str, object]:
-    """Build a transport-free episode plan bound to the frozen CQL model."""
+    """Build a surrogate-only plan with explicit target-transport conditioning."""
 
     if spec.variant != "No-Safety-Mask" or spec.execution_class != "surrogate_test_only":
         raise ValueError("surrogate campaign requires the canonical No-Safety-Mask spec")
@@ -233,6 +242,7 @@ def build_no_safety_mask_plan(
         project_config_path
     )
     profiles = tuple(only_profiles or config.network_profiles)
+    transports = tuple(only_transports or config.real_protocols.transports)
     sizes = tuple(only_sizes or config.file_sizes_mib)
     contents = tuple(only_contents or config.data_types)
     repetitions = tuple(
@@ -240,6 +250,13 @@ def build_no_safety_mask_plan(
     )
     if not profiles or not set(profiles) <= set(config.network_profiles):
         raise ValueError("No-Safety-Mask profile filter is outside the base matrix")
+    if (
+        not transports
+        or len(set(transports)) != len(transports)
+        or not set(transports) <= set(config.real_protocols.transports)
+        or not set(transports) <= set(TARGET_TRANSPORTS)
+    ):
+        raise ValueError("No-Safety-Mask transport filter is outside the base matrix")
     if not sizes or not set(sizes) <= set(config.file_sizes_mib):
         raise ValueError("No-Safety-Mask size filter is outside the base matrix")
     if not contents or not set(contents) <= set(config.data_types):
@@ -253,6 +270,7 @@ def build_no_safety_mask_plan(
     for digest, label in (
         (candidate_model_hash, "candidate model"),
         (model_freeze_manifest_hash, "model freeze manifest"),
+        (ood_detector_hash, "OOD detector"),
     ):
         if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
             raise ValueError(f"{label} hash must be lowercase SHA-256")
@@ -266,44 +284,49 @@ def build_no_safety_mask_plan(
             raise ValueError(f"{label} commit must be a full lowercase object ID")
     episodes: list[dict[str, object]] = []
     for profile in profiles:
-        for size in sizes:
-            for content in contents:
-                for repetition in repetitions:
-                    condition = {
-                        "network_profile": profile,
-                        "file_size_mib": size,
-                        "data_type": content,
-                        "repetition": repetition,
-                        "comparison_seed": _condition_seed(
-                            config.seed,
-                            profile=profile,
-                            file_size_mib=size,
-                            data_type=content,
-                            repetition=repetition,
-                        ),
-                    }
-                    episodes.append({
-                        **condition,
-                        "episode_key": _domain_hash(
-                            EPISODE_HASH_DOMAIN,
-                            {
-                                **condition,
-                                "ablation_spec_hash": spec.canonical_hash,
-                                "candidate_model_hash": candidate_model_hash,
-                                "project_config_hash": security_binding[
-                                    "project_config_hash"
-                                ],
-                                "surrogate_security_policy_hash": security_binding[
-                                    "surrogate_security_policy_hash"
-                                ],
-                            },
-                        ),
-                    })
+        for transport in transports:
+            target_transport = TARGET_TRANSPORTS[transport]
+            for size in sizes:
+                for content in contents:
+                    for repetition in repetitions:
+                        condition = {
+                            "network_profile": profile,
+                            "transport_selector": transport,
+                            "target_transport": target_transport,
+                            "file_size_mib": size,
+                            "data_type": content,
+                            "repetition": repetition,
+                            "comparison_seed": _condition_seed(
+                                config.seed,
+                                profile=profile,
+                                target_transport=target_transport,
+                                file_size_mib=size,
+                                data_type=content,
+                                repetition=repetition,
+                            ),
+                        }
+                        episodes.append({
+                            **condition,
+                            "episode_key": _domain_hash(
+                                EPISODE_HASH_DOMAIN,
+                                {
+                                    **condition,
+                                    "ablation_spec_hash": spec.canonical_hash,
+                                    "candidate_model_hash": candidate_model_hash,
+                                    "project_config_hash": security_binding[
+                                        "project_config_hash"
+                                    ],
+                                    "surrogate_security_policy_hash": security_binding[
+                                        "surrogate_security_policy_hash"
+                                    ],
+                                },
+                            ),
+                        })
     unsigned: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "execution_class": "surrogate_test_only",
         "result_class": COUNTERFACTUAL_RESULT_CLASS,
-        "transport_dimension": "absent_by_design",
+        "transport_dimension": "surrogate_target_conditioning_only",
         "real_protocol_execution": False,
         "real_security_event_measurement": REAL_SECURITY_STATUS,
         **security_binding,
@@ -315,10 +338,12 @@ def build_no_safety_mask_plan(
         "candidate_id": candidate_id,
         "candidate_model_hash": candidate_model_hash,
         "model_freeze_manifest_hash": model_freeze_manifest_hash,
+        "ood_detector_hash": ood_detector_hash,
         "base_seed": config.seed,
         "superblock_size": config.superblock_size,
         "filters": {
             "network_profiles": list(profiles),
+            "target_transports": [TARGET_TRANSPORTS[value] for value in transports],
             "file_sizes_mib": list(sizes),
             "data_types": list(contents),
             "repetitions": list(repetitions),
@@ -338,6 +363,9 @@ def _execute_episode(
     profile_catalog: Mapping[str, object],
 ) -> tuple[dict[str, object], list[dict[str, object]]]:
     profile_name = str(episode["network_profile"])
+    target_transport = str(episode["target_transport"])
+    if target_transport not in set(TARGET_TRANSPORTS.values()):
+        raise ValueError("No-Safety-Mask episode has an unsupported target transport")
     compressibility, entropy = CONTENT_PARAMETERS[str(episode["data_type"])]
     state_builder = selector.state_builder
     if not hasattr(state_builder, "clone"):
@@ -353,6 +381,10 @@ def _execute_episode(
         state_builder=state_builder.clone(frozen=True),  # type: ignore[attr-defined]
         security_policy=SecurityPolicy.from_mapping(
             plan["surrogate_security_policy"]  # type: ignore[arg-type]
+        ),
+        backend=SurrogateBackend(
+            profile_catalog[profile_name],  # type: ignore[arg-type]
+            transport_name=target_transport,
         ),
     )
     selector.reset()
@@ -421,6 +453,7 @@ def _execute_episode(
             "episode_key": episode["episode_key"],
             "network_profile": profile_name,
             "transport": "none_surrogate",
+            "target_transport": target_transport,
             "file_size_mib": episode["file_size_mib"],
             "data_type": episode["data_type"],
             "repetition": episode["repetition"],
@@ -465,6 +498,8 @@ def _execute_episode(
             "ablation_spec_hash": spec.canonical_hash,
             "ablation_reference": spec.reference,
             "candidate_model_hash": plan["candidate_model_hash"],
+            "model_freeze_manifest_hash": plan["model_freeze_manifest_hash"],
+            "ood_detector_hash": plan["ood_detector_hash"],
             "project_config_hash": plan["project_config_hash"],
             "source_security_policy_hash": plan["source_security_policy_hash"],
             "surrogate_security_policy_hash": plan["surrogate_security_policy_hash"],
@@ -483,6 +518,7 @@ def _execute_episode(
         "episode_key": episode["episode_key"],
         "network_profile": profile_name,
         "transport": "none_surrogate",
+        "target_transport": target_transport,
         "file_size_mib": episode["file_size_mib"],
         "data_type": episode["data_type"],
         "repetition": episode["repetition"],
@@ -513,6 +549,7 @@ def _execute_episode(
         "candidate_id": plan["candidate_id"],
         "candidate_model_hash": plan["candidate_model_hash"],
         "model_freeze_manifest_hash": plan["model_freeze_manifest_hash"],
+        "ood_detector_hash": plan["ood_detector_hash"],
         "project_config_hash": plan["project_config_hash"],
         "source_security_policy_hash": plan["source_security_policy_hash"],
         "surrogate_security_policy_hash": plan["surrogate_security_policy_hash"],
@@ -646,6 +683,7 @@ def _publish_surrogate_outputs(
         "candidate_id": plan["candidate_id"],
         "candidate_model_hash": plan["candidate_model_hash"],
         "model_freeze_manifest_hash": plan["model_freeze_manifest_hash"],
+        "ood_detector_hash": plan["ood_detector_hash"],
         "project_config_hash": plan["project_config_hash"],
         "source_security_policy_hash": plan["source_security_policy_hash"],
         "surrogate_security_policy_hash": plan["surrogate_security_policy_hash"],
@@ -683,6 +721,7 @@ def run_no_safety_mask_campaign(
     training_git_commit: str,
     project_config_path: str | Path | None = None,
     only_profiles: Sequence[str] | None = None,
+    only_transports: Sequence[str] | None = None,
     only_sizes: Sequence[int] | None = None,
     only_contents: Sequence[str] | None = None,
     only_repetitions: Sequence[int] | None = None,
@@ -701,16 +740,21 @@ def run_no_safety_mask_campaign(
         raise ValueError("CQL policy model differs from its freeze manifest")
     if selector.reward_schema_hash != DURATION_REWARD_SCHEMA_HASH:
         raise ValueError("No-Safety-Mask requires the frozen duration-reward CQL candidate")
+    ood_detector_hash = getattr(selector.ood_detector, "detector_hash", None)
+    if not isinstance(ood_detector_hash, str):
+        raise ValueError("No-Safety-Mask CQL candidate omitted its frozen OOD detector hash")
     plan = build_no_safety_mask_plan(
         spec=spec,
         experiment_config_path=experiment_config_path,
         candidate_id=candidate_id,
         candidate_model_hash=selector.candidate_model_hash,
         model_freeze_manifest_hash=freeze.freeze_manifest_hash,
+        ood_detector_hash=ood_detector_hash,
         execution_git_commit=execution_git_commit,
         training_git_commit=training_git_commit,
         project_config_path=project_config_path,
         only_profiles=only_profiles,
+        only_transports=only_transports,
         only_sizes=only_sizes,
         only_contents=only_contents,
         only_repetitions=only_repetitions,
@@ -774,12 +818,17 @@ def run_no_safety_mask_campaign(
                 "candidate_id": candidate_id,
                 "candidate_model_hash": selector.candidate_model_hash,
                 "model_freeze_manifest_hash": freeze.freeze_manifest_hash,
+                "ood_detector_hash": ood_detector_hash,
                 "project_config_hash": plan["project_config_hash"],
                 "source_security_policy_hash": plan["source_security_policy_hash"],
                 "surrogate_security_policy_hash": plan[
                     "surrogate_security_policy_hash"
                 ],
                 "security_policy_projection_class": plan["projection_class"],
+                "action_schema_hash": ActionCodec().schema_hash,
+                "state_schema_hash": selector.state_builder.schema_hash,
+                "state_stats_hash": selector.state_builder.stats_hash,
+                "reward_schema_hash": selector.reward_schema_hash,
                 "error": f"{type(exc).__name__}: {exc}",
             }
             blocks = []

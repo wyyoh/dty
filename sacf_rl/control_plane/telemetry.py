@@ -19,7 +19,16 @@ def _rate(value: float | None, name: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class TelemetrySnapshot:
-    """One decision-time observation; unavailable protocol fields remain ``None``."""
+    """One receiver-confirmed decision-boundary telemetry record.
+
+    ``goodput_bps`` and ``send_rate_bps`` describe the just-completed block.
+    ``retransmissions`` is the interval delta since the preceding boundary,
+    never a connection-lifetime counter.  ``bytes_in_flight`` is an
+    instantaneous boundary sample; a measured/modelled interval peak is kept
+    separately in ``peak_bytes_in_flight``.  Unavailable values remain
+    ``None``.  Only the explicitly enumerated v3 features in ``state.py`` enter
+    the learning observation; all other fields are audit/guard evidence.
+    """
 
     timestamp_s: float
     backend: str
@@ -42,6 +51,7 @@ class TelemetrySnapshot:
     pto_count: int | None = None
     cwnd_bytes: int | None = None
     bytes_in_flight: int | None = None
+    peak_bytes_in_flight: int | None = None
     pacing_rate_bps: float | None = None
     delivery_rate_bps: float | None = None
     app_feedback_delay_ms: float | None = None
@@ -76,7 +86,7 @@ class TelemetrySnapshot:
         for name in (
             "goodput_bps", "send_rate_bps", "bandwidth_estimate_bps", "srtt_ms", "min_rtt_ms",
             "rttvar_ms", "retransmissions", "timeout_count", "pto_count", "cwnd_bytes",
-            "bytes_in_flight", "pacing_rate_bps", "delivery_rate_bps", "app_feedback_delay_ms",
+            "bytes_in_flight", "peak_bytes_in_flight", "pacing_rate_bps", "delivery_rate_bps", "app_feedback_delay_ms",
             "queue_delay_ms", "cpu_percent", "memory_mib", "compression_mbps", "encryption_mbps",
             "decryption_mbps", "content_entropy_bits",
         ):
@@ -94,4 +104,3 @@ class TelemetrySnapshot:
         """Return a JSON-serializable mapping without inventing missing values."""
 
         return asdict(self)
-

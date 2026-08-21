@@ -24,7 +24,10 @@ from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.data_plane.models import TransportSecurityProfile
 from sacf_rl.experiments.protocol_session import receive_file_async, receive_file_sync, send_file_async, send_file_sync
-from sacf_rl.experiments.real_policy import RealPolicySessionBuilder
+from sacf_rl.experiments.real_policy import (
+    REAL_LEARNING_TELEMETRY_SEMANTICS,
+    RealPolicySessionBuilder,
+)
 from sacf_rl.experiments.telemetry_adapters import (
     PINNED_AIOQUIC_VERSION,
     quic_read_only_snapshot,
@@ -745,10 +748,13 @@ def _partial_client_payload(
         "security_evidence": _security_evidence_payload(evidence, transport_runtime),
         "transport_runtime": dict(transport_runtime),
         "pre_telemetry": session.initial_snapshot.to_dict(),
+        "pre_transport_metrics": dict(session.initial_transport_metrics),
         "block_records": [_block_record_payload(record) for record in block_records],
         "decisions": [asdict(record) for record in session.policy.decisions],
         "transitions": [record.to_dict() for record in session.policy.transitions],
         "outcome_snapshots": [snapshot.to_dict() for snapshot in session.outcome_snapshots],
+        "runtime_audit_metrics": [dict(row) for row in session.runtime_audit_metrics],
+        "learning_state_telemetry_semantics": dict(REAL_LEARNING_TELEMETRY_SEMANTICS),
         "trajectory_path": str(args.trajectory_jsonl),
         "trajectory_count": trajectory_count,
         "qlog_path": qlog_path,
@@ -832,6 +838,7 @@ def _checkpoint_observer(
                     transport_runtime,
                 ),
                 "transport_runtime": dict(transport_runtime),
+                "pre_transport_metrics": dict(session.initial_transport_metrics),
                 "scenario": scenario,
                 "timing": dict(timing),
                 "candidate_evaluation_authorization_hash": (
@@ -907,10 +914,13 @@ def _client_payload(
         "transport_runtime": runtime,
         "final_transport_metrics": final_metrics,
         "pre_telemetry": session.initial_snapshot.to_dict(),
+        "pre_transport_metrics": dict(session.initial_transport_metrics),
         "block_records": [_block_record_payload(record) for record in sender.block_records],
         "decisions": [asdict(record) for record in session.policy.decisions],
         "transitions": [record.to_dict() for record in session.policy.transitions],
         "outcome_snapshots": [snapshot.to_dict() for snapshot in session.outcome_snapshots],
+        "runtime_audit_metrics": [dict(row) for row in session.runtime_audit_metrics],
+        "learning_state_telemetry_semantics": dict(REAL_LEARNING_TELEMETRY_SEMANTICS),
         "trajectory_path": str(trajectory_path),
         "trajectory_count": trajectory_count,
         "qlog_path": qlog_path,

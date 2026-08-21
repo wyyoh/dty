@@ -160,7 +160,15 @@ def test_analysis_only_oracle_enumerates_every_legal_action_and_manifests(
     assert transfers[0]["real_protocol_executed"] == "False"
     assert transfers[0]["all_legal_actions_enumerated"] == "True"
     assert blocks[0]["legal_action_count"] == blocks[0]["enumerated_legal_action_count"] == "48"
+    assert blocks[0]["block_id"] == "0"
+    assert blocks[0]["boundary_block_id"] == "1"
+    assert "model_bandwidth_capacity_bps" in json.loads(blocks[0]["simulator_audit_metrics"])
     assert sum(row["selected"] == "True" for row in candidates) == 1
+    assert {row["preview_boundary_block_id"] for row in candidates} == {"1"}
+    assert all(
+        "model_bandwidth_capacity_bps" in json.loads(row["simulator_audit_metrics"])
+        for row in candidates
+    )
     assert {row["candidate_set_hash"] for row in candidates} == {blocks[0]["candidate_set_hash"]}
     assert {row["condition_hash"] for row in candidates} == {str(plan["analysis_only"][0]["condition_hash"])}
     assert summary[0]["measurement_class"] == "surrogate_model_output"

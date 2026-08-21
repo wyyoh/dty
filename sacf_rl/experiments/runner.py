@@ -34,6 +34,7 @@ from sacf_rl.experiments.real_policy import RealPolicySessionBuilder
 from sacf_rl.experiments.tls_transfer import run_tls_loopback_transfer
 from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH, TrajectoryBuffer
 from sacf_rl.online.policy import OfflineQPolicy
+from sacf_rl.rl.backends import SurrogateBackend
 from sacf_rl.rl.behavior_cloning import (
     MaskedBehaviorCloningNetwork,
     load_behavior_cloning,
@@ -43,6 +44,12 @@ from sacf_rl.rl.env import SafeACFEnv
 from sacf_rl.rl.network import load_network_profiles
 from sacf_rl.rl.training import load_maskable_ppo
 from sacf_rl.security import SecurityPolicy, TransportSecurityEvidence
+
+
+SURROGATE_TRANSPORT_CAPABILITIES = {
+    "tls": "tcp_tls13",
+    "quic": "quic_v1_tls13",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,13 +192,20 @@ class ExperimentRunner:
     def _probe_env(self) -> SafeACFEnv:
         data_type = self.config.data_types[0]
         compressibility, entropy = CONTENT_PARAMETERS[data_type]
+        transport = self.config.real_protocols.transports[0]
+        transport_capability = SURROGATE_TRANSPORT_CAPABILITIES[transport]
+        profile = self.network_profiles[self.config.network_profiles[0]]
         return SafeACFEnv(
-            network_profile=self.network_profiles[self.config.network_profiles[0]],
+            network_profile=profile,
             file_size_bytes=self.config.file_sizes_mib[0] * 1024 * 1024,
             superblock_size=self.config.superblock_size,
             compressibility=compressibility,
             entropy_bits=entropy,
             seed=self.config.seed,
+            backend=SurrogateBackend(
+                profile,
+                transport_name=transport_capability,
+            ),
             security_policy=self._surrogate_security_policy(),
             transport_evidence=TransportSecurityEvidence.none("experiment-surrogate"),
         )
@@ -298,6 +312,7 @@ class ExperimentRunner:
         file_size_mib: int,
         data_type: str,
         profile_name: str,
+        transport: str,
         seed: int,
         ppo_model: object | None,
         bc_model: MaskedBehaviorCloningNetwork | None,
@@ -307,13 +322,22 @@ class ExperimentRunner:
         logger: JsonEventLogger,
     ) -> tuple[dict[str, object], list[dict[str, object]]]:
         compressibility, entropy = CONTENT_PARAMETERS[data_type]
+        try:
+            transport_capability = SURROGATE_TRANSPORT_CAPABILITIES[transport]
+        except KeyError as exc:
+            raise ValueError(f"unsupported surrogate target transport: {transport}") from exc
+        profile = self.network_profiles[profile_name]
         env = SafeACFEnv(
-            network_profile=self.network_profiles[profile_name],
+            network_profile=profile,
             file_size_bytes=file_size_mib * 1024 * 1024,
             superblock_size=self.config.superblock_size,
             compressibility=compressibility,
             entropy_bits=entropy,
             seed=seed,
+            backend=SurrogateBackend(
+                profile,
+                transport_name=transport_capability,
+            ),
             security_policy=self._surrogate_security_policy(),
             transport_evidence=TransportSecurityEvidence.none("experiment-surrogate"),
         )
@@ -337,6 +361,7 @@ class ExperimentRunner:
         previous_action: int | None = None
         terminated = False
         while not terminated:
+            executed_block_id = env.latest_snapshot.block_id
             mask = env.action_masks()
             mask_hash = hashlib.sha256(mask.astype(np.uint8).tobytes()).hexdigest()
             decision = selector.choose(observation)
@@ -352,16 +377,28 @@ class ExperimentRunner:
             security_violations += int(info["security_violations"])
             total_reward += float(reward)
             snapshot = info["snapshot"]
+            boundary_block_id = int(snapshot["block_id"])
+            if boundary_block_id != executed_block_id + 1:
+                raise RuntimeError("surrogate outcome snapshot violated the block-boundary contract")
+            simulator_audit_metrics = json.dumps(
+                dict(info["simulator_audit_metrics"]),
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             block_row: dict[str, object] = {
                 "transfer_id": transfer_id,
                 "method": method,
                 "backend": "surrogate",
+                "transport": transport,
+                "transport_capability": transport_capability,
                 "network_profile": profile_name,
                 "domain_label": self.config.domain_label,
                 "file_size_mib": file_size_mib,
                 "data_type": data_type,
                 "seed": seed,
-                "block_id": snapshot["block_id"],
+                "block_id": executed_block_id,
+                "boundary_block_id": boundary_block_id,
                 "proposed_action_id": decision.proposed_action_id,
                 "baseline_action_id": decision.baseline_action_id,
                 "executed_action_id": decision.executed_action_id,
@@ -385,6 +422,7 @@ class ExperimentRunner:
                 "srtt_ms": snapshot["srtt_ms"],
                 "loss_rate": snapshot["loss_rate"],
                 "cpu_percent": snapshot["cpu_percent"],
+                "simulator_audit_metrics": simulator_audit_metrics,
                 "security_violations": info["security_violations"],
                 "reward_completion_time": info["reward_components"]["completion_time"],
                 "reward_goodput": info["reward_components"]["goodput"],
@@ -402,6 +440,8 @@ class ExperimentRunner:
             "transfer_id": transfer_id,
             "method": method,
             "backend": "surrogate",
+            "transport": transport,
+            "transport_capability": transport_capability,
             "network_profile": profile_name,
             "domain_label": self.config.domain_label,
             "file_size_mib": file_size_mib,
@@ -411,6 +451,7 @@ class ExperimentRunner:
             "elapsed_s": elapsed_s,
             "goodput_mbps": file_size_mib * 8 / max(elapsed_s, 1e-9),
             "blocks": len(blocks),
+            "simulator_audit_record_count": len(blocks),
             "total_reward": total_reward,
             "median_block_s": statistics.median(float(row["duration_s"]) for row in blocks),
             "p95_block_s": _percentile([float(row["duration_s"]) for row in blocks], 95),
@@ -689,38 +730,49 @@ class ExperimentRunner:
                     for file_size_mib in self.config.file_sizes_mib:
                         for data_type in self.config.data_types:
                             for profile_name in self.config.network_profiles:
-                                for repetition in range(self.config.repetitions):
-                                    seed = _paired_condition_seed(
-                                        self.config.seed,
-                                        backend="surrogate",
-                                        profile_name=profile_name,
-                                        file_size_mib=file_size_mib,
-                                        data_type=data_type,
-                                        repetition=repetition,
-                                    )
-                                    transfer_id = f"sim-{transfer_index:06d}"
-                                    transfer_index += 1
-                                    try:
-                                        transfer, blocks = self._run_surrogate(
-                                            transfer_id=transfer_id,
-                                            method=method,
+                                for transport in self.config.real_protocols.transports:
+                                    transport_capability = SURROGATE_TRANSPORT_CAPABILITIES[transport]
+                                    for repetition in range(self.config.repetitions):
+                                        seed = _paired_condition_seed(
+                                            self.config.seed,
+                                            backend="surrogate",
+                                            transport=transport,
+                                            profile_name=profile_name,
                                             file_size_mib=file_size_mib,
                                             data_type=data_type,
-                                            profile_name=profile_name,
-                                            seed=seed,
-                                            ppo_model=ppo_model,
-                                            bc_model=bc_model,
-                                            cql_policy=cql_policy,
-                                            state_builder=state_builder,
-                                            ood_detector=ood_detector,
-                                            logger=logger,
+                                            repetition=repetition,
                                         )
-                                        transfers.append(transfer)
-                                        block_rows.extend(blocks)
-                                    except MethodUnavailable as exc:
-                                        item = {"transfer_id": transfer_id, "method": method, "backend": "surrogate", "reason": str(exc)}
-                                        skipped.append(item)
-                                        logger.log("combination_skipped", **item)
+                                        transfer_id = f"sim-{transfer_index:06d}-{transport}"
+                                        transfer_index += 1
+                                        try:
+                                            transfer, blocks = self._run_surrogate(
+                                                transfer_id=transfer_id,
+                                                method=method,
+                                                file_size_mib=file_size_mib,
+                                                data_type=data_type,
+                                                profile_name=profile_name,
+                                                transport=transport,
+                                                seed=seed,
+                                                ppo_model=ppo_model,
+                                                bc_model=bc_model,
+                                                cql_policy=cql_policy,
+                                                state_builder=state_builder,
+                                                ood_detector=ood_detector,
+                                                logger=logger,
+                                            )
+                                            transfers.append(transfer)
+                                            block_rows.extend(blocks)
+                                        except MethodUnavailable as exc:
+                                            item = {
+                                                "transfer_id": transfer_id,
+                                                "method": method,
+                                                "backend": "surrogate",
+                                                "transport": transport,
+                                                "transport_capability": transport_capability,
+                                                "reason": str(exc),
+                                            }
+                                            skipped.append(item)
+                                            logger.log("combination_skipped", **item)
             real = self.config.real_protocols
             if real.enabled and real.execution_scope == "linux_netem":
                 item = {

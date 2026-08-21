@@ -11,6 +11,8 @@ environment:
   evaluation_profiles: [burst_loss, recovery, mixed_mobile]
   training_content_types: [compressible, mixed, incompressible]
   evaluation_content_types: [compressible, mixed, incompressible]
+  training_transports: [tcp_tls13, quic_v1_tls13]
+  evaluation_transports: [tcp_tls13, quic_v1_tls13]
 reward:
   completion_time: 1.0
   goodput: 0.10

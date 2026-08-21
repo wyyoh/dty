@@ -62,9 +62,15 @@ from sacf_rl.experiments.matrix_plan import (
     domain_hash,
     select_plan_tasks,
     stable_task_key,
+    validate_timeout_s,
 )
 from sacf_rl.experiments.matrix_statistics import write_matrix_statistics
 from sacf_rl.experiments.netem import LinuxNetemTopology
+from sacf_rl.experiments.real_policy import (
+    REAL_LEARNING_STATE_EXCLUSIONS,
+    REAL_LEARNING_TELEMETRY_SEMANTICS,
+)
+from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH
 from sacf_rl.rl.network import NetworkProfile, load_network_profiles
 
 
@@ -169,6 +175,27 @@ def _validate_project_config_snapshot(
     return dict(snapshot)
 
 
+def _frozen_plan_timeout_s(plan: Mapping[str, object]) -> float:
+    """Validate and return the timeout carried by every deployable identity."""
+
+    timeout_s = validate_timeout_s(
+        plan.get("timeout_s"),
+        label="full matrix plan timeout_s",
+    )
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, list):
+        raise RuntimeError("full matrix plan tasks are malformed")
+    for raw in tasks:
+        if not isinstance(raw, Mapping):
+            raise RuntimeError("full matrix plan task is malformed")
+        if validate_timeout_s(
+            raw.get("timeout_s"),
+            label="deployable task timeout_s",
+        ) != timeout_s:
+            raise RuntimeError("deployable task timeout_s differs from the frozen plan")
+    return timeout_s
+
+
 def _bind_project_snapshot_to_plan(
     plan: Mapping[str, object],
     snapshot: Mapping[str, object],
@@ -177,6 +204,7 @@ def _bind_project_snapshot_to_plan(
 
     project_hash = snapshot["project_config_hash"]
     security_hash = snapshot["security_policy_hash"]
+    timeout_s = _frozen_plan_timeout_s(plan)
     payload = dict(plan)
     payload.pop("plan_hash", None)
     tasks: list[dict[str, object]] = []
@@ -201,6 +229,7 @@ def _bind_project_snapshot_to_plan(
             "candidate_evaluation_authorization_hash": task.get(
                 "candidate_evaluation_authorization_hash"
             ),
+            "timeout_s": timeout_s,
         })
         tasks.append(task)
     analysis_only: list[dict[str, object]] = []
@@ -780,7 +809,14 @@ def _flatten_blocks(
     decisions = payload.get("decisions", [])
     transitions = payload.get("transitions", [])
     snapshots = payload.get("outcome_snapshots", [])
-    if not (len(records) == len(decisions) == len(transitions) == len(snapshots)):
+    runtime_audit = payload.get("runtime_audit_metrics", [])
+    if payload.get("learning_state_telemetry_semantics") != REAL_LEARNING_TELEMETRY_SEMANTICS:
+        raise RuntimeError("remote client returned incompatible learning-state telemetry semantics")
+    if not (
+        isinstance(runtime_audit, list)
+        and len(records) == len(decisions) == len(transitions) == len(snapshots) == len(runtime_audit)
+        and all(isinstance(row, dict) for row in runtime_audit)
+    ):
         raise RuntimeError("remote client returned incomplete block evidence")
     rows: list[dict[str, object]] = []
     timing = payload.get("timing", {})
@@ -788,7 +824,14 @@ def _flatten_blocks(
     transfer_start_wall_ns = timing.get("client_transfer_start_wall_time_ns") if isinstance(timing, dict) else None
     if not isinstance(transfer_start_ns, int):
         raise RuntimeError("remote client omitted the transfer monotonic origin")
-    for record, decision, transition, snapshot in zip(records, decisions, transitions, snapshots, strict=True):
+    for record, decision, transition, snapshot, audit in zip(
+        records,
+        decisions,
+        transitions,
+        snapshots,
+        runtime_audit,
+        strict=True,
+    ):
         block_start_ns = record.get("started_monotonic_ns")
         block_end_ns = record.get("completed_monotonic_ns")
         if not isinstance(block_start_ns, int) or not isinstance(block_end_ns, int):
@@ -798,6 +841,26 @@ def _flatten_blocks(
         exact_duration = (block_end_ns - block_start_ns) / 1_000_000_000
         if abs(float(record["duration_s"]) - exact_duration) > 1e-9:
             raise RuntimeError("remote block duration differs from its monotonic boundaries")
+        audit_duration = audit.get("receiver_confirmed_block_duration_s")
+        host_cpu_percent = audit.get("host_cpu_percent")
+        process_rss_mib = audit.get("process_rss_mib")
+        if (
+            audit.get("block_id") != record.get("block_id")
+            or not isinstance(audit_duration, (int, float))
+            or abs(float(audit_duration) - exact_duration) > 1e-9
+            or not isinstance(host_cpu_percent, (int, float))
+            or not math.isfinite(float(host_cpu_percent))
+            or not 0 <= float(host_cpu_percent) <= 100
+            or not isinstance(process_rss_mib, (int, float))
+            or not math.isfinite(float(process_rss_mib))
+            or float(process_rss_mib) <= 0
+            or audit.get("learning_state_exclusions") != list(REAL_LEARNING_STATE_EXCLUSIONS)
+        ):
+            raise RuntimeError("remote runtime-audit metrics are invalid or misaligned")
+        if any(
+            snapshot.get(name) is not None for name in REAL_LEARNING_STATE_EXCLUSIONS
+        ):
+            raise RuntimeError("audit-only telemetry leaked into the learning state")
         block_start_elapsed = (block_start_ns - transfer_start_ns) / 1_000_000_000
         elapsed = (block_end_ns - transfer_start_ns) / 1_000_000_000
         block_start_wall_ns = (
@@ -904,6 +967,17 @@ def _flatten_blocks(
             "cwnd_bytes": snapshot.get("cwnd_bytes"),
             "bytes_in_flight": snapshot.get("bytes_in_flight"),
             "delivery_rate_bps": snapshot.get("delivery_rate_bps"),
+            "learning_state_app_feedback_delay_ms": snapshot.get("app_feedback_delay_ms"),
+            "learning_state_cpu_percent": snapshot.get("cpu_percent"),
+            "learning_state_memory_mib": snapshot.get("memory_mib"),
+            "receiver_confirmed_block_duration_s": audit.get(
+                "receiver_confirmed_block_duration_s"
+            ),
+            "host_cpu_percent": audit.get("host_cpu_percent"),
+            "process_rss_mib": audit.get("process_rss_mib"),
+            "learning_state_exclusions": json.dumps(
+                audit.get("learning_state_exclusions", []), separators=(",", ":")
+            ),
             "security_violations": transition.get("security_violations"),
             "illegal_actions": transition.get("invalid_actions"),
             "authentication_failures": transition.get("authentication_failures"),
@@ -1503,6 +1577,10 @@ def _execute_task(
     method = str(task["method"])
     transport = str(task["transport"])
     profile_name = str(task["network_profile"])
+    timeout_s = validate_timeout_s(
+        task.get("timeout_s"),
+        label="deployable task timeout_s",
+    )
     scenario_reference = _scenario_reference(scenario)
     if ablation_spec is not None and ablation_spec.runtime_method != method:
         raise ValueError(
@@ -1553,6 +1631,8 @@ def _execute_task(
         "action_schema_hash": task["action_schema_hash"],
         "state_schema_hash": task["state_schema_hash"],
         "state_stats_hash": task["state_stats_hash"],
+        "reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
+        "timeout_s": timeout_s,
         "source_cache_path": str(source),
         "candidate_id": (
             _arg(args, "candidate_id")
@@ -1644,7 +1724,7 @@ def _execute_task(
         "--private-key", str(certificates.private_key),
         "--result-json", str(server_result),
         "--server-ready-file", str(server_ready_file),
-        "--timeout-s", str(args.timeout_s),
+        "--timeout-s", str(timeout_s),
         "--execution-scope", "linux_three_namespace_netem",
     ]
     client_command = [
@@ -1662,7 +1742,7 @@ def _execute_task(
         "--superblock-size", str(load_experiment_config(args.config).superblock_size),
         "--compressibility", str(CONTENT_PARAMETERS[str(task["data_type"])][0]),
         "--entropy-bits", str(CONTENT_PARAMETERS[str(task["data_type"])][1]),
-        "--timeout-s", str(args.timeout_s),
+        "--timeout-s", str(timeout_s),
         "--execution-scope", "linux_three_namespace_netem",
         "--network-profile", profile_name,
         "--ready-file", str(ready_file),
@@ -1694,7 +1774,7 @@ def _execute_task(
         transfer_ready_file=transfer_ready_file,
         transfer_start_file=transfer_start_file,
         random_seed=int(task["comparison_seed"]),
-        ready_timeout_s=args.timeout_s,
+        ready_timeout_s=timeout_s,
     )
     server: subprocess.Popen[str] | None = None
     client: subprocess.Popen[str] | None = None
@@ -1718,7 +1798,7 @@ def _execute_task(
             pass_fds=(key_descriptor,),
             env=server_environment,
         )
-        _wait_for_server_ready(server_ready_file, server, args.timeout_s)
+        _wait_for_server_ready(server_ready_file, server, timeout_s)
         scheduler.start()
         client = subprocess.Popen(
             topology.namespace_command(topology.client, client_launch),
@@ -1731,7 +1811,7 @@ def _execute_task(
         )
         os.close(key_descriptor)
         key_descriptor = None
-        deadline = time.monotonic() + args.timeout_s
+        deadline = time.monotonic() + timeout_s
         while client.poll() is None:
             if scheduler.error is not None:
                 error = f"netem scheduler failed: {type(scheduler.error).__name__}: {scheduler.error}"
@@ -1899,10 +1979,21 @@ def _execute_task(
     if not isinstance(final_metrics, dict):
         final_metrics = {}
     outcomes = payload.get("outcome_snapshots", [])
+    runtime_audit = payload.get("runtime_audit_metrics", [])
     cpu_values = [
         float(snapshot["cpu_percent"])
         for snapshot in outcomes
         if isinstance(snapshot, dict) and isinstance(snapshot.get("cpu_percent"), (int, float))
+    ]
+    host_cpu_values = [
+        float(row["host_cpu_percent"])
+        for row in runtime_audit
+        if isinstance(row, dict) and isinstance(row.get("host_cpu_percent"), (int, float))
+    ]
+    process_rss_values = [
+        float(row["process_rss_mib"])
+        for row in runtime_audit
+        if isinstance(row, dict) and isinstance(row.get("process_rss_mib"), (int, float))
     ]
     transfer: dict[str, object] = {
         **metadata,
@@ -1927,6 +2018,8 @@ def _execute_task(
         "policy_inference_p50_ms": _percentile(inference, 50),
         "policy_inference_p95_ms": _percentile(inference, 95),
         "cpu_percent_peak": max(cpu_values) if cpu_values else None,
+        "host_cpu_percent_peak": max(host_cpu_values) if host_cpu_values else None,
+        "process_rss_mib_peak": max(process_rss_values) if process_rss_values else None,
         "retransmissions": final_metrics.get("retransmissions"),
         "pto_count": final_metrics.get("pto_count"),
         "cwnd_bytes": final_metrics.get("cwnd_bytes"),
@@ -2044,6 +2137,7 @@ def _failure_from_exception(
     return {
         **task,
         **ablation_binding,
+        "reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
         "method_order": json.dumps(task["method_order"], separators=(",", ":")),
         "transfer_id": (
             f"n{int(task['global_index']):07d}-{task['transport']}-{str(task['method']).lower()}-"
@@ -2100,11 +2194,27 @@ def _rebuild_from_attempts(
     expected_tasks: int,
     analysis_only_count: int,
     skipped: list[dict[str, object]],
-    timeout_s: float,
     bootstrap_replicates: int,
     seed: int,
 ) -> dict[str, object]:
+    frozen_timeout_s = _frozen_plan_timeout_s(plan)
     records = journal.records()
+    for record in records:
+        task = dict(record["task"])
+        transfer = dict(record["transfer"])
+        try:
+            task_timeout_s = validate_timeout_s(
+                task.get("timeout_s"),
+                label="attempt task timeout_s",
+            )
+            transfer_timeout_s = validate_timeout_s(
+                transfer.get("timeout_s"),
+                label="attempt transfer timeout_s",
+            )
+        except ValueError as exc:
+            raise RuntimeError("attempt is missing its frozen timeout_s binding") from exc
+        if task_timeout_s != frozen_timeout_s or transfer_timeout_s != frozen_timeout_s:
+            raise RuntimeError("attempt timeout_s differs from the frozen matrix plan")
     effective = journal.effective_by_task()
     effective_records = sorted(
         effective.values(),
@@ -2168,7 +2278,7 @@ def _rebuild_from_attempts(
         fieldnames=None if transfers else (
             "task_key", "global_index", "transfer_id", "method", "transport",
             "network_profile", "file_size_mib", "data_type", "repetition",
-            "status", "completed", "timed_out", "elapsed_s", "error",
+            "timeout_s", "status", "completed", "timed_out", "elapsed_s", "error",
         ),
     )
     atomic_write_text(
@@ -2200,14 +2310,14 @@ def _rebuild_from_attempts(
         attempts,
         fieldnames=None if attempts else (
             "task_key", "global_index", "transfer_id", "attempt_number",
-            "attempt_record_hash", "status", "completed", "timed_out", "error",
+            "attempt_record_hash", "timeout_s", "status", "completed", "timed_out", "error",
         ),
     )
     derived = write_matrix_statistics(
         output,
         transfers=transfers,
         blocks=blocks,
-        timeout_cap_s=timeout_s,
+        timeout_cap_s=frozen_timeout_s,
         bootstrap_replicates=bootstrap_replicates,
         seed=seed,
         expected_tasks=expected_tasks,
@@ -2235,6 +2345,7 @@ def _rebuild_from_attempts(
         network_execution="linux_netns_veth_tc_netem",
         measurement_class="controlled_emulation",
         result_class=result_class,
+        timeout_s=frozen_timeout_s,
         planned_deployable_transfers=plan["deployable_transfer_count"],
         planned_analysis_only=plan["analysis_only_count"],
         selected_deployable_transfers=expected_tasks,
@@ -2847,8 +2958,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         )
     if _arg(args, "retry_failed", False) and not _arg(args, "resume", False):
         raise ValueError("--retry-failed requires --resume")
-    if float(args.timeout_s) <= 0:
-        raise ValueError("--timeout-s must be positive")
+    requested_timeout_s = validate_timeout_s(args.timeout_s, label="--timeout-s")
 
     registry_root_raw = _arg(args, "candidate_registry_root")
     candidate_id = _arg(args, "candidate_id")
@@ -3027,8 +3137,10 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             )
             for method in real.methods
         },
+        timeout_s=requested_timeout_s,
     )
     plan = _bind_project_snapshot_to_plan(plan, project_snapshot)
+    frozen_timeout_s = _frozen_plan_timeout_s(plan)
     selected_tasks = select_plan_tasks(
         plan["tasks"],  # type: ignore[arg-type]
         only_profiles=only_profiles,
@@ -3089,6 +3201,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         "only_content": sorted(only_contents or []),
         "only_repetition": sorted(only_repetitions or []),
         "candidate_evaluation_authorization_hash": candidate_evaluation_authorization_hash,
+        "timeout_s": frozen_timeout_s,
     }
 
     resume = bool(_arg(args, "resume", False))
@@ -3103,8 +3216,19 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             if not existing_plan_path.is_file():
                 raise RuntimeError("resume output is missing full_matrix_plan.json")
             existing_plan = json.loads(existing_plan_path.read_text(encoding="utf-8"))
+            existing_unsigned_plan = dict(existing_plan)
+            existing_unsigned_plan.pop("plan_hash", None)
+            if existing_plan.get("plan_hash") != domain_hash(
+                PLAN_HASH_DOMAIN,
+                existing_unsigned_plan,
+            ):
+                raise RuntimeError("resume full_matrix_plan.json hash is invalid")
             if existing_plan.get("plan_hash") != plan["plan_hash"]:
-                raise RuntimeError("resume plan hash differs from current git/config/model/schema bindings")
+                raise RuntimeError(
+                    "resume plan hash differs from current git/config/model/schema/timeout bindings"
+                )
+            if _frozen_plan_timeout_s(existing_plan) != frozen_timeout_s:
+                raise RuntimeError("resume timeout_s differs from the frozen matrix plan")
             existing_environment_path = output / "environment.json"
             if not existing_environment_path.is_file():
                 raise RuntimeError("resume output is missing environment.json")
@@ -3153,6 +3277,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 "project_config_hash": project_snapshot["project_config_hash"],
                 "security_policy_hash": project_snapshot["security_policy_hash"],
                 "action_schema_hash": ActionCodec().schema_hash,
+                "timeout_s": frozen_timeout_s,
                 "model_bindings": model_details,
             })
             atomic_write_json(output / "model_metadata.json", model_details)
@@ -3161,6 +3286,11 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             scope = json.loads(scope_path.read_text(encoding="utf-8"))
             if scope.get("plan_hash") != plan["plan_hash"]:
                 raise RuntimeError("selection scope belongs to another matrix plan")
+            if validate_timeout_s(
+                scope.get("timeout_s"),
+                label="selection scope timeout_s",
+            ) != frozen_timeout_s:
+                raise RuntimeError("selection scope timeout_s differs from the frozen plan")
             cumulative_task_keys = set(scope.get("selected_task_keys", []))
             cumulative_analysis_ids = set(scope.get("selected_analysis_ids", []))
         else:
@@ -3173,6 +3303,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         scope = {
             "schema_version": 1,
             "plan_hash": plan["plan_hash"],
+            "timeout_s": frozen_timeout_s,
             "updated_utc": datetime.now(timezone.utc).isoformat(),
             "selected_task_count": len(cumulative_task_keys),
             "selected_analysis_only_count": len(cumulative_analysis_ids),
@@ -3199,6 +3330,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         resolved["execution_scope"] = "linux_three_namespace_netem"
         resolved["apply_requested"] = args.apply
         resolved["plan_hash"] = plan["plan_hash"]
+        resolved["timeout_s"] = frozen_timeout_s
         resolved["project_config_snapshot"] = "project_config_snapshot.json"
         resolved["project_config_hash"] = project_snapshot["project_config_hash"]
         resolved["security_policy_hash"] = project_snapshot["security_policy_hash"]
@@ -3235,7 +3367,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             qlog_reserve_ratio=qlog_ratio,
             structured_bytes_per_block=structured_bytes,
             safety_factor=safety_factor,
-            timeout_s=float(args.timeout_s),
+            timeout_s=frozen_timeout_s,
         )
         atomic_write_json(output / "storage_plan.json", dry_estimate)
         journal = AttemptJournal(output)
@@ -3277,6 +3409,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             environment_binding_hash=run_environment["environment_binding_hash"],
             project_config_hash=project_snapshot["project_config_hash"],
             security_policy_hash=project_snapshot["security_policy_hash"],
+            timeout_s=frozen_timeout_s,
             **manifest_execution_identity,
         )
         if not args.apply:
@@ -3323,7 +3456,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             qlog_reserve_ratio=qlog_ratio,
             structured_bytes_per_block=structured_bytes,
             safety_factor=safety_factor,
-            timeout_s=float(args.timeout_s),
+            timeout_s=frozen_timeout_s,
         )
         minimum_free = int(float(_arg(args, "minimum_free_gib", 0.0)) * 1024**3)
         required_free = max(int(remaining_estimate["required_free_bytes"]), minimum_free)
@@ -3352,6 +3485,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             environment_binding_hash=run_environment["environment_binding_hash"],
             project_config_hash=project_snapshot["project_config_hash"],
             security_policy_hash=project_snapshot["security_policy_hash"],
+            timeout_s=frozen_timeout_s,
             **manifest_execution_identity,
         )
 
@@ -3364,7 +3498,6 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 expected_tasks=len(cumulative_task_keys),
                 analysis_only_count=len(cumulative_analysis_ids),
                 skipped=skipped,
-                timeout_s=float(args.timeout_s),
                 bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
                 seed=config.seed,
             )
@@ -3457,7 +3590,6 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             expected_tasks=len(cumulative_task_keys),
             analysis_only_count=len(cumulative_analysis_ids),
             skipped=skipped,
-            timeout_s=float(args.timeout_s),
             bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
             seed=config.seed,
         )

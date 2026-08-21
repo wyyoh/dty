@@ -80,6 +80,44 @@ def test_training_and_evaluation_partitions_have_distinct_profiles() -> None:
     assert set(training["profile_names"]).isdisjoint(evaluation["profile_names"])
 
 
+def test_transport_capability_is_balanced_and_bound_to_scenario_identity() -> None:
+    source = sampler()
+    scenarios = [source.sample(seed) for seed in range(8)]
+    assert [scenario.transport for scenario in scenarios] == [
+        "tcp_tls13", "quic_v1_tls13",
+        "tcp_tls13", "quic_v1_tls13",
+        "tcp_tls13", "quic_v1_tls13",
+        "tcp_tls13", "quic_v1_tls13",
+    ]
+    assert all(scenario.to_dict()["transport"] == scenario.transport for scenario in scenarios)
+    assert source.manifest()["transports"] == ["tcp_tls13", "quic_v1_tls13"]
+    assert len({scenario.scenario_id for scenario in scenarios}) == len(scenarios)
+
+
+def test_surrogate_initial_and_outcome_use_sampled_transport_capability() -> None:
+    source = sampler()
+    initial = source.sample(1)
+    env = SafeACFEnv(
+        network_profile=initial.network_profile,
+        file_size_bytes=initial.file_size_bytes,
+        superblock_size=1048576,
+        compressibility=initial.compressibility,
+        entropy_bits=initial.entropy_bits,
+        seed=1,
+        scenario_sampler=source,
+    )
+    _observation, info = env.reset(seed=1)
+    assert info["scenario"]["transport"] == "quic_v1_tls13"
+    assert env.latest_snapshot.transport == "quic_v1_tls13"
+    assert env.latest_snapshot.goodput_bps is None
+    assert env.latest_snapshot.srtt_ms is None
+    action = int(next(index for index, legal in enumerate(env.action_masks()) if legal))
+    _observation, _reward, _terminated, _truncated, step_info = env.step(action)
+    assert step_info["snapshot"]["transport"] == "quic_v1_tls13"
+    assert step_info["snapshot"]["block_id"] == 1
+    env.close()
+
+
 def test_profile_override_cannot_cross_split() -> None:
     settings = _load_rl_settings(None)
     try:

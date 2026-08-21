@@ -33,6 +33,20 @@ git diff --check
 test -z "$(git status --porcelain)"
 ```
 
+Before generating any local model or experiment output, keep the generated
+artifact root outside the repository or exclude it in this clone.  This is
+required because every applied run fails closed on untracked files:
+
+```bash
+grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
+git check-ignore -q artifacts/new-formal-evidence
+test -z "$(git status --porcelain)"
+```
+
+The clone-local rule leaves the repository `.gitignore` unchanged.  Publish
+finalized evidence explicitly after the run; do not expose an active output
+root to Git status while measurements are in progress.
+
 Freeze BC, PPO and an active registry-selected OfflineQ candidate before planning. The runner hashes model directories, state schema/statistics, action schema, config bytes and commit into stable task identities. Absolute model paths are retained as provenance but are excluded from task identity, so moving the same frozen bundle into WSL2 does not renumber tasks.
 
 Generate the full plan without measurements:
@@ -41,8 +55,8 @@ Generate the full plan without measurements:
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_full.yaml \
   --output artifacts/full-matrix-plan \
-  --ppo-model-dir artifacts/models/frozen/ppo \
-  --bc-model-path artifacts/models/frozen/bc/bc_model.pt \
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <active-candidate-id>
 ```
@@ -76,11 +90,11 @@ Each profile directory contains `requested_profile.yaml`, per-segment JSON,
 Use a new output directory for each stage:
 
 ```bash
-sudo --preserve-env=PATH .venv-wsl/bin/python -m sacf_rl linux-netem \
+sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_smoke.yaml \
   --output artifacts/smoke-matrix/run-001 --apply \
-  --ppo-model-dir artifacts/models/frozen/ppo \
-  --bc-model-path artifacts/models/frozen/bc/bc_model.pt \
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <active-candidate-id>
 ```
@@ -91,14 +105,17 @@ Formal WSL configurations use `secure_random` transfer keys. Deterministic
 test keys are limited to protocol fixtures and cannot pass candidate evidence
 construction or support a security claim.
 
-Resume only with the same output, commit, config, models, schemas and dependency/platform binding:
+Resume only with the same output, commit, config, models, schemas,
+dependency/platform binding, and `--timeout-s`. The timeout is frozen into the
+full-plan hash and every deployable task key. A resume or retry that changes it
+fails before topology creation or transfer execution:
 
 ```bash
-sudo --preserve-env=PATH .venv-wsl/bin/python -m sacf_rl linux-netem \
+sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_full.yaml \
   --output artifacts/full-matrix/run-001 --apply --resume \
-  --ppo-model-dir artifacts/models/frozen/ppo \
-  --bc-model-path artifacts/models/frozen/bc/bc_model.pt \
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <active-candidate-id>
 ```
@@ -161,6 +178,6 @@ passes through `offline-gate` and the evidence-specific manual
 
 ## Rebuildable statistics
 
-The effective view selects the first completed attempt for a task; if no attempt completed, it retains the latest failure. `per_transfer.csv`, `per_block.csv`, `attempts.csv`, `summary.csv`, `paired_comparisons.csv`, `action_timeline.csv`, `report.md`, and paper tables are rebuilt from immutable attempts. Completion rate and capped mean include failed/time-out tasks. Fields prefixed `success_` use completed tasks only and include median, Q1, Q3, nearest-rank p95, mean, sample standard deviation and a percentile bootstrap confidence interval. Paired comparisons use identical condition hashes and report missing pairs, completion-rate deltas, paired timing deltas and a paired bootstrap interval. Safety tables expose unknown evidence, ineligible claims and predictable test keys rather than treating absent evidence as proof. Dynamic-adaptation tables include only transfers that crossed the required profile phases; exclusions are counted separately.
+The effective view selects the first completed attempt for a task; if no attempt completed, it retains the latest failure. `per_transfer.csv`, `per_block.csv`, `attempts.csv`, `summary.csv`, `paired_comparisons.csv`, `action_timeline.csv`, `report.md`, and paper tables are rebuilt from immutable attempts. Completion rate and capped mean include failed/time-out tasks; the cap is read only from the frozen plan timeout and must match every effective transfer row. Fields prefixed `success_` use completed tasks only and include median, Q1, Q3, nearest-rank p95, mean, sample standard deviation and a percentile bootstrap confidence interval. Paired comparisons use identical condition hashes and report missing pairs, completion-rate deltas, paired timing deltas and a paired bootstrap interval. Safety tables expose unknown evidence, ineligible claims and predictable test keys rather than treating absent evidence as proof. Dynamic-adaptation tables include only transfers that crossed the required profile phases; exclusions are counted separately.
 
 Received payloads are deleted only after destination/source SHA-256 equality is established, and the cleanup result is recorded. Source bytes are reused across paired methods for the same scenario. CSV, JSON, per-attempt evidence, qdisc validation, failure records and manifests remain retained. `paper_claims.md` is an evidence index and deliberately generates no performance-superiority prose.

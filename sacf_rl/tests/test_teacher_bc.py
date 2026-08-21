@@ -36,6 +36,7 @@ def test_teacher_dataset_and_masked_behavior_cloning(tmp_path: Path) -> None:
     records = load_teacher_dataset(dataset_path)
     assert all(record.action_mask[record.teacher_action_id] for record in records)
     assert all(record.action_costs[record.teacher_action_id] is not None for record in records)
+    assert [record.block_id for record in records] == [0, 1, 2] * 3
 
     state_builder = StateBuilder().freeze()
     state_stats_hash = state_builder.stats_hash

@@ -14,7 +14,7 @@ from sacf_rl.control_plane.baselines import load_baselines
 from sacf_rl.control_plane.policy_runner import PolicyRunner
 from sacf_rl.control_plane.risk import OODDetector
 from sacf_rl.control_plane.safety import SafetyShield
-from sacf_rl.control_plane.state import StateBuilder
+from sacf_rl.control_plane.state import FEATURE_NAMES, STATE_SCHEMA_VERSION, StateBuilder
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
 from sacf_rl.experiments.protocol_session import BlockSessionRecord, DecisionFunction
 from sacf_rl.online.buffer import DURATION_REWARD_SCHEMA_HASH, TrajectoryBuffer
@@ -25,6 +25,31 @@ if TYPE_CHECKING:
 
 
 GuardEventHandler = Callable[[tuple[str, ...]], Mapping[str, object] | None]
+
+REAL_LEARNING_STATE_EXCLUSIONS = (
+    "app_feedback_delay_ms",
+    "cpu_percent",
+    "memory_mib",
+)
+REAL_LEARNING_TELEMETRY_SEMANTICS = {
+    "state_schema_version": STATE_SCHEMA_VERSION,
+    "decision_boundary": "after_previous_receiver_confirmed_block_before_next_decision",
+    "learning_features": list(FEATURE_NAMES),
+    "audit_only_snapshot_fields": [
+        "bandwidth_estimate_bps", "loss_rate", "reorder_rate", "duplicate_rate",
+        "retransmissions", "timeout_count", "pto_count", "bytes_in_flight",
+        "peak_bytes_in_flight", "pacing_rate_bps", "delivery_rate_bps",
+        "app_feedback_delay_ms", "queue_delay_ms", "cpu_percent", "memory_mib",
+        "compression_mbps", "encryption_mbps", "decryption_mbps",
+        "authentication_failures", "decryption_failures", "decompression_failures",
+    ],
+    "app_feedback_delay_ms": "unavailable_real_equivalent",
+    "cpu_percent": "unavailable_real_equivalent",
+    "memory_mib": "unavailable_real_equivalent",
+    "host_cpu_percent": "audit_only_not_learning_state",
+    "process_rss_mib": "audit_only_not_learning_state",
+    "receiver_confirmed_block_duration_s": "audit_and_reward_not_app_feedback_delay",
+}
 
 
 def metric_float(metrics: Any, name: str) -> float | None:
@@ -115,7 +140,9 @@ class RealPolicySessionBuilder:
         self.total_blocks = math.ceil(source_size / superblock_size)
         self.policy: PolicyRunner | None = None
         self.initial_snapshot: TelemetrySnapshot | None = None
+        self.initial_transport_metrics: dict[str, object] = {}
         self.outcome_snapshots: list[TelemetrySnapshot] = []
+        self.runtime_audit_metrics: list[dict[str, object]] = []
         if cql_policy is not None and (
             cql_policy.state_builder.schema_hash != state_builder.schema_hash
             or cql_policy.state_builder.stats_hash != state_builder.stats_hash
@@ -158,6 +185,11 @@ class RealPolicySessionBuilder:
     ) -> tuple[DecisionFunction, Any]:
         if self.policy is not None:
             raise RuntimeError("policy session factory was invoked more than once")
+        self.initial_transport_metrics = (
+            {str(key): value for key, value in initial_metrics.items()}
+            if hasattr(initial_metrics, "items")
+            else {}
+        )
         initial = TelemetrySnapshot(
             timestamp_s=0.0,
             backend=self.backend,
@@ -166,14 +198,17 @@ class RealPolicySessionBuilder:
             file_size_bytes=self.source_size,
             bytes_sent=0,
             bytes_acked=0,
-            bandwidth_estimate_bps=metric_float(initial_metrics, "delivery_rate_bps"),
-            srtt_ms=metric_float(initial_metrics, "srtt_ms"),
-            min_rtt_ms=metric_float(initial_metrics, "min_rtt_ms"),
-            rttvar_ms=metric_float(initial_metrics, "rttvar_ms"),
-            retransmissions=metric_int(initial_metrics, "retransmissions"),
-            pto_count=metric_int(initial_metrics, "pto_count"),
-            cwnd_bytes=metric_int(initial_metrics, "cwnd_bytes"),
-            bytes_in_flight=metric_int(initial_metrics, "bytes_in_flight"),
+            # No receiver-confirmed block exists yet.  Preserve the transport
+            # probe separately, while keeping the cold-start learning mask
+            # identical to the surrogate contract.
+            bandwidth_estimate_bps=None,
+            srtt_ms=None,
+            min_rtt_ms=None,
+            rttvar_ms=None,
+            retransmissions=None,
+            pto_count=None,
+            cwnd_bytes=None,
+            bytes_in_flight=None,
             content_entropy_bits=self.entropy_bits,
             compressibility=self.compressibility,
         )
@@ -214,10 +249,11 @@ class RealPolicySessionBuilder:
             ablation_metadata=self.ablation_metadata,
         )
         cumulative_plain = 0
-        previous_retransmissions = metric_int(initial_metrics, "retransmissions") or 0
+        previous_retransmissions = metric_int(initial_metrics, "retransmissions")
         previous_config: tuple[int, int, str] | None = None
         blocks_since_switch = 0
         elapsed = 0.0
+        process = psutil.Process()
 
         def observe_block(record: BlockSessionRecord) -> None:
             nonlocal cumulative_plain, previous_retransmissions
@@ -225,14 +261,22 @@ class RealPolicySessionBuilder:
             metrics = record.transport_metrics
             cumulative_plain += record.receipt.plain_bytes
             elapsed += record.duration_s
-            retransmissions = metric_int(metrics, "retransmissions")
-            retransmission_delta = max((retransmissions or 0) - previous_retransmissions, 0)
-            if retransmissions is not None:
-                previous_retransmissions = retransmissions
+            retransmissions_total = metric_int(metrics, "retransmissions")
+            retransmission_delta = (
+                retransmissions_total - previous_retransmissions
+                if retransmissions_total is not None
+                and previous_retransmissions is not None
+                and retransmissions_total >= previous_retransmissions
+                else None
+            )
+            # A missing sample breaks interval continuity.  The next valid
+            # cumulative value re-establishes the baseline and cannot yield a
+            # delta spanning an unobserved block.
+            previous_retransmissions = retransmissions_total
             packet_count = max(math.ceil(record.bytes_framed / 1400), 1)
             loss_rate = (
                 min(retransmission_delta / packet_count, 1.0)
-                if retransmissions is not None
+                if retransmission_delta is not None
                 else None
             )
             config_tuple = (
@@ -243,6 +287,20 @@ class RealPolicySessionBuilder:
             switched = previous_config is not None and config_tuple != previous_config
             blocks_since_switch = 0 if switched else blocks_since_switch + 1
             previous_config = config_tuple
+            host_cpu_percent = float(psutil.cpu_percent(interval=None))
+            process_rss_mib = process.memory_info().rss / (1024 * 1024)
+            self.runtime_audit_metrics.append(
+                {
+                    "block_id": record.block_id,
+                    "receiver_confirmed_block_duration_s": record.duration_s,
+                    "host_cpu_percent": host_cpu_percent,
+                    "process_rss_mib": process_rss_mib,
+                    "native_retransmissions_total": retransmissions_total,
+                    "retransmissions_delta": retransmission_delta,
+                    "retransmission_to_framed_packet_ratio": loss_rate,
+                    "learning_state_exclusions": list(REAL_LEARNING_STATE_EXCLUSIONS),
+                }
+            )
             snapshot = TelemetrySnapshot(
                 timestamp_s=elapsed,
                 backend=self.backend,
@@ -253,21 +311,29 @@ class RealPolicySessionBuilder:
                 bytes_acked=cumulative_plain,
                 goodput_bps=record.receipt.plain_bytes * 8 / max(record.duration_s, 1e-9),
                 send_rate_bps=record.bytes_framed * 8 / max(record.duration_s, 1e-9),
-                bandwidth_estimate_bps=metric_float(metrics, "delivery_rate_bps"),
+                # Native delivery/pacing values remain distinct audit fields;
+                # neither is relabelled as a bandwidth estimator.
+                bandwidth_estimate_bps=None,
                 srtt_ms=metric_float(metrics, "srtt_ms"),
                 min_rtt_ms=metric_float(metrics, "min_rtt_ms"),
                 rttvar_ms=metric_float(metrics, "rttvar_ms"),
-                loss_rate=loss_rate,
-                retransmissions=retransmissions,
+                loss_rate=None,
+                retransmissions=retransmission_delta,
                 timeout_count=metric_int(metrics, "timeout_count"),
                 pto_count=metric_int(metrics, "pto_count"),
                 cwnd_bytes=metric_int(metrics, "cwnd_bytes"),
                 bytes_in_flight=metric_int(metrics, "bytes_in_flight"),
                 pacing_rate_bps=metric_float(metrics, "pacing_rate_bps"),
                 delivery_rate_bps=metric_float(metrics, "delivery_rate_bps"),
-                app_feedback_delay_ms=record.duration_s * 1000,
-                cpu_percent=float(psutil.cpu_percent(interval=None)),
-                memory_mib=psutil.Process().memory_info().rss / (1024 * 1024),
+                # The surrogate feature is a feedback RTT, not the complete
+                # receiver-confirmed superblock duration.  Likewise, its CPU
+                # and memory features describe per-block pipeline resources,
+                # whereas psutil exposes host CPU and whole-process RSS.  Keep
+                # those real measurements in ``runtime_audit_metrics`` and
+                # mark the non-equivalent learning features as unavailable.
+                app_feedback_delay_ms=None,
+                cpu_percent=None,
+                memory_mib=None,
                 content_entropy_bits=self.entropy_bits,
                 compressibility=self.compressibility,
                 current_compression_id=record.config.compression_id,

@@ -2,6 +2,11 @@
 
 BC, MaskablePPO and discrete CQL training now finish by writing `model_freeze_manifest.json` atomically. The manifest records the exact Git object ID and dirty-status hash, canonical training-config hash, seed, action schema, state schema, frozen normalization statistics, reward/objective schema, development split, primary model hash and every file in the artifact directory. Loading recomputes the manifest and rejects added, removed or changed files.
 
+Telemetry contract v3 changes the state version, feature order and missing-value
+distribution. Every v2 normalization file, BC/PPO model, CQL candidate and OOD
+detector is therefore archival and rejected by current loaders; the v3 sequence
+below starts from a new freeze root.
+
 The three training paths persist the following minimum set:
 
 | Family | Primary model | Required bindings |
@@ -22,6 +27,19 @@ The accepted lifecycle is:
 6. Build a joint canonical bundle with `build_evaluation_bundle_from_runs`; each child root is fully verified before its non-overlapping paired rows are combined. Any provenance, security, hash, pairing or split failure aborts construction.
 7. Import the bundle, run the fixed gate, review the evidence hash, then promote with explicit manual approval.
 
+Formal WSL2 runners require a clean worktree.  Before creating the model and
+experiment roots below, place them outside the repository or add the generated
+artifact root to this clone only:
+
+```bash
+grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
+git check-ignore -q artifacts/new-formal-evidence
+```
+
+This local rule can be overridden deliberately when publishing finalized,
+manifest-verified evidence; it must remain active while a formal run is in
+progress.
+
 There is no path from a training unit test or surrogate rollout to formal promotion evidence. The integration tests use synthetic filesystem fixtures solely to verify fail-closed mechanics and do not report performance results.
 
 ## Reproducible WSL2 training sequence
@@ -34,7 +52,7 @@ hashes, and freeze manifests. The reference command is:
 ```bash
 python -m sacf_rl train \
   --config sacf_rl/configs/rl.yaml \
-  --output artifacts/models/frozen/bc-ppo \
+  --output artifacts/models/frozen/bc-ppo-v3 \
   --mode all --seed 20260729 \
   --teacher-episodes 128 --bc-epochs 50 --timesteps 100000
 ```
@@ -51,8 +69,8 @@ evaluation result.
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply \
-  --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
-  --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 
 python scripts/export_effective_transitions.py \
   --run-root artifacts/cql-training/run-001 \
@@ -61,7 +79,7 @@ python scripts/export_effective_transitions.py \
 
 python -m sacf_rl offline-learn \
   --trajectories artifacts/cql-training/transitions.jsonl \
-  --state-schema artifacts/models/frozen/bc-ppo/ppo/state_schema.json \
+  --state-schema artifacts/models/frozen/bc-ppo-v3/ppo/state_schema.json \
   --registry-root artifacts/models/frozen/candidate-registry \
   --epochs 100 --seed 20260729 --timeout-s 1800
 ```

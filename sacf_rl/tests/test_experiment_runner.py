@@ -66,8 +66,8 @@ def test_runner_writes_source_backed_artifact_tree_and_skips_missing_model(tmp_p
     write_config(config)
     result = ExperimentRunner(config, artifact_root=tmp_path / "artifacts").run()
     run_dir = Path(result.run_dir)
-    assert result.transfers == 4  # FCST + Oracle surrogate, then TLS + QUIC FCST.
-    assert result.skipped == 1  # OfflinePPO is absent and is not replaced by a fabricated row.
+    assert result.transfers == 6  # FCST + Oracle under two surrogate transports, then two real FCST rows.
+    assert result.skipped == 2  # Missing OfflinePPO is recorded once per surrogate transport stratum.
     assert result.security_violations == 0
     assert result.illegal_actions == 0
     required = {
@@ -77,9 +77,16 @@ def test_runner_writes_source_backed_artifact_tree_and_skips_missing_model(tmp_p
     assert required <= {path.relative_to(run_dir).as_posix() for path in run_dir.rglob("*") if path.is_file()}
     with (run_dir / "per_transfer.csv").open("r", encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
-    assert len(rows) == 4
+    assert len(rows) == 6
     assert {row["backend"] for row in rows} == {"surrogate", "tcp_tls13_loopback", "quic_tls13_loopback"}
     assert all(row["method"] != "OfflinePPO" for row in rows)
+    surrogate_rows = [row for row in rows if row["backend"] == "surrogate"]
+    assert len(surrogate_rows) == 4
+    assert {row["transport"] for row in surrogate_rows} == {"tls", "quic"}
+    assert {row["transport_capability"] for row in surrogate_rows} == {
+        "tcp_tls13", "quic_v1_tls13",
+    }
+    assert all(row["simulator_audit_record_count"] == "1" for row in surrogate_rows)
     real_rows = [row for row in rows if row["backend"] != "surrogate"]
     assert all(row["dynamic_policy_decisions"] == "2" for row in real_rows)
     assert all(row["receiver_confirmed_blocks"] == "2" for row in real_rows)
@@ -95,6 +102,16 @@ def test_runner_writes_source_backed_artifact_tree_and_skips_missing_model(tmp_p
         assert pre_telemetry["bytes_acked"] == 0
     with (run_dir / "per_block.csv").open("r", encoding="utf-8-sig", newline="") as stream:
         block_rows = list(csv.DictReader(stream))
+    surrogate_blocks = [row for row in block_rows if row["backend"] == "surrogate"]
+    assert len(surrogate_blocks) == 4
+    assert all(row["block_id"] == "0" and row["boundary_block_id"] == "1" for row in surrogate_blocks)
+    assert {
+        row["transport_capability"] for row in surrogate_blocks
+    } == {"tcp_tls13", "quic_v1_tls13"}
+    assert all(
+        "model_bandwidth_capacity_bps" in json.loads(row["simulator_audit_metrics"])
+        for row in surrogate_blocks
+    )
     real_blocks = [row for row in block_rows if row["backend"] != "surrogate"]
     assert len(real_blocks) == 4
     assert all(row["granularity"] == "receiver_confirmed_superblock_closed_loop" for row in real_blocks)
@@ -115,7 +132,11 @@ def test_runner_writes_source_backed_artifact_tree_and_skips_missing_model(tmp_p
         for row in real_blocks
     )
     skipped = json.loads((run_dir / "skipped.json").read_text(encoding="utf-8"))
-    assert skipped[0]["method"] == "OfflinePPO"
+    assert len(skipped) == 2
+    assert {row["method"] for row in skipped} == {"OfflinePPO"}
+    assert {row["transport_capability"] for row in skipped} == {
+        "tcp_tls13", "quic_v1_tls13",
+    }
     report = (run_dir / "report.md").read_text(encoding="utf-8")
     assert "not weak-network performance claims" in report
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -192,6 +213,12 @@ real_protocols:
         cql_model_dir=candidate_dir,
     ).run()
     assert result.transfers == 1
+    with (Path(result.run_dir) / "per_transfer.csv").open(
+        "r", encoding="utf-8-sig", newline=""
+    ) as stream:
+        transfer = next(csv.DictReader(stream))
+    assert transfer["transport"] == "tls"
+    assert transfer["transport_capability"] == "tcp_tls13"
     loaded = json.loads((Path(result.run_dir) / "model_metadata.json").read_text(encoding="utf-8"))
     assert loaded["offline_q"]["candidate_model_hash"] == metadata["candidate_model_hash"]
     assert loaded["state_stats_hash"] == builder.stats_hash

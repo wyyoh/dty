@@ -141,20 +141,27 @@ OfflineQ 候选晋升只接受一个联合 `EvaluationBundle`。该文件包含�
 
 在具备 root、`ip` 和 `tc` 的 Linux 主机执行真实矩阵：
 
+正式执行会拒绝任何脏工作树。生成的模型和实验根目录应放在仓库外，
+或仅在当前克隆中排除；这不会改动共享 `.gitignore`：
+
 ```bash
+grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
+git check-ignore -q artifacts/new-formal-evidence
+test -z "$(git status --porcelain)"
+
 export SACF_TC_BINARY=/root/research/toolchains/iproute2-6.18.0/tc/tc
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_smoke.yaml \
   --output artifacts/smoke-matrix/run-001 --apply \
-  --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
-  --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt \
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt \
   --candidate-registry-root artifacts/models/frozen/candidate-registry \
   --candidate-id <active-candidate-id>
 ```
 
 先通过 smoke，再依次改用 medium 和 full 配置。长矩阵支持 `--resume`、`--retry-failed`、`--start-index` 和全部 `--only-*` 选择器。执行器创建 client/router/server 三个 namespace，在 router 两侧独立整形，验证路由、ping 和 qdisc 后再启动跨进程 TLS/QUIC。每个超块保存策略决定、接收端回执、TCP_INFO/QUIC 恢复指标和完整 RL transition。真实 OfflineQ/CQL 执行只接受注册表中已通过门禁并激活的候选；公共 CLI 拒绝用目录路径绕过注册表。完整运行手册见 `docs/WSL2_MATRIX_EXECUTION.md`。
 
-基准矩阵默认不改变候选注册表。部署演练可显式增加 `--auto-rollback-active-candidate`；当前真实成功块遥测已接线的回滚触发包括持续吞吐退化、超时/PTO、非法动作和 OOD。触发后会以当前候选 ID 做 compare-and-swap 校验，回滚注册表中的候选，并将当前传输锁存到基线策略，后续超块不再调用已撤销候选。回滚事件写入传输结果。接收端认证或解码导致传输直接失败时，当前协议会终止该次传输，不将该失败表述为已执行的在线回滚。
+基准矩阵默认不改变候选注册表。部署演练可显式增加 `--auto-rollback-active-candidate`；当前真实成功块路径可触发的回滚条件包括基线不可用或持续吞吐退化、RTT 膨胀、推理超时、非法动作、OOD 和过度切换。触发后会以当前候选 ID 做 compare-and-swap 校验，回滚注册表中的候选，并将当前传输锁存到基线策略，后续超块不再调用已撤销候选。回滚事件写入传输结果。TCP 超时与 QUIC PTO 目前没有稳定的跨块累计事件计数，在 v3 中保持缺失，不能声称已接入该触发；接收端认证或解码失败会直接终止传输，也不表述为已执行的在线回滚。
 
 每个 `artifacts/experiments/<run_id>/` 包含：
 

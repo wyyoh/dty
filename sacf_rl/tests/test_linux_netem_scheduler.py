@@ -10,11 +10,16 @@ from sacf_rl.experiments.linux_netem_runner import (
     CONDITION_HASH_DOMAIN,
     NETEM_SCHEDULE_HASH_DOMAIN,
     _ProfileScheduler,
+    _flatten_blocks,
     _paired_condition_seed,
     _profile_exposure_evidence,
     _scenario_evidence,
     _schedule_overlap,
     _security_evidence_complete,
+)
+from sacf_rl.experiments.real_policy import (
+    REAL_LEARNING_STATE_EXCLUSIONS,
+    REAL_LEARNING_TELEMETRY_SEMANTICS,
 )
 from sacf_rl.rl.network import NetworkConditions, NetworkProfile, NetworkSegment
 
@@ -231,6 +236,86 @@ def test_schedule_overlap_preserves_cross_segment_exposure() -> None:
     assert segment == "mixed"
     assert weighted == {"bandwidth_mbps": 6.0, "delay_ms": 60.0}
     assert [item["fraction"] for item in overlaps] == [0.5, 0.5]
+
+
+def test_flattened_real_blocks_keep_audit_resources_out_of_learning_state() -> None:
+    duration_s = 1.0
+    payload = {
+        "timing": {
+            "client_transfer_start_monotonic_ns": 1_000_000_000,
+            "client_transfer_start_wall_time_ns": 2_000_000_000,
+        },
+        "block_records": [{
+            "block_id": 0,
+            "started_monotonic_ns": 1_000_000_000,
+            "completed_monotonic_ns": 2_000_000_000,
+            "duration_s": duration_s,
+            "bytes_framed": 1200,
+            "config": {
+                "compression_id": 1,
+                "fragment_size": 65536,
+                "crypto_profile": "AES_256_GCM",
+            },
+            "receipt": {
+                "accepted": True,
+                "version": 2,
+                "file_id": "f" * 32,
+                "block_id": 0,
+                "config_version": 1,
+                "block_sha256": "a" * 64,
+                "reason": "",
+                "plain_bytes": 1024,
+                "processing_ns": 100,
+            },
+            "transport_metrics": {},
+        }],
+        "decisions": [{
+            "proposed_action_id": 61,
+            "baseline_action_id": 61,
+            "executed_action_id": 61,
+            "inference_ms": 1.0,
+            "fallback_used": False,
+            "fallback_reasons": [],
+            "legal_action_count": 1,
+        }],
+        "transitions": [{
+            "action_mask": [True],
+            "next_action_mask": [False],
+            "reward": -duration_s,
+            "reward_action_id": 61,
+        }],
+        "outcome_snapshots": [{
+            "app_feedback_delay_ms": None,
+            "cpu_percent": None,
+            "memory_mib": None,
+        }],
+        "runtime_audit_metrics": [{
+            "block_id": 0,
+            "receiver_confirmed_block_duration_s": duration_s,
+            "host_cpu_percent": 73.5,
+            "process_rss_mib": 384.0,
+            "learning_state_exclusions": list(REAL_LEARNING_STATE_EXCLUSIONS),
+        }],
+        "learning_state_telemetry_semantics": dict(REAL_LEARNING_TELEMETRY_SEMANTICS),
+    }
+    schedule = [{
+        "segment": 0,
+        "applied_monotonic_ns": 1_000_000_000,
+        "conditions": {"bandwidth_mbps": 10.0, "delay_ms": 20.0},
+    }]
+
+    row = _flatten_blocks(payload, {}, schedule)[0]
+    assert row["duration_s"] == duration_s
+    assert row["receiver_confirmed_block_duration_s"] == duration_s
+    assert row["host_cpu_percent"] == 73.5
+    assert row["process_rss_mib"] == 384.0
+    assert row["learning_state_app_feedback_delay_ms"] is None
+    assert row["learning_state_cpu_percent"] is None
+    assert row["learning_state_memory_mib"] is None
+
+    payload["outcome_snapshots"][0]["memory_mib"] = 384.0
+    with pytest.raises(RuntimeError, match="leaked into the learning state"):
+        _flatten_blocks(payload, {}, schedule)
 
 
 def test_dynamic_claim_requires_block_exposure_to_every_planned_segment() -> None:

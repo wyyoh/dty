@@ -126,6 +126,7 @@ def quic_read_only_snapshot(protocol: object) -> dict[str, int | float | None | 
             "bytes_in_flight": None,
             "bytes_retrans": None,
             "pto_count": None,
+            "pto_backoff_count": None,
             "delivery_rate_bps": None,
             "pacing_rate_bps": None,
         }
@@ -169,7 +170,11 @@ def quic_read_only_snapshot(protocol: object) -> dict[str, int | float | None | 
         ),
         # aioquic 1.3 has no stable cumulative retransmitted-byte counter.
         "bytes_retrans": None,
-        "pto_count": integer("_pto_count"),
+        # aioquic's private ``_pto_count`` is the current exponential-backoff
+        # state, not a cumulative count of PTO events.  Preserve it under an
+        # audit-only name and do not relabel it as an event counter.
+        "pto_count": None,
+        "pto_backoff_count": integer("_pto_count"),
         # aioquic 1.3 does not expose stable read-only delivery/pacing rates.
         "delivery_rate_bps": None,
         "pacing_rate_bps": None,

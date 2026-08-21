@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import random
 import time
-from typing import Protocol
+from types import MappingProxyType
+from typing import Mapping, Protocol
 
 from sacf_rl.common.hashing import sha256_bytes
 from sacf_rl.control_plane.actions import ActionSpec
@@ -45,6 +46,19 @@ class StepResult:
     cpu_time_s: float
     snapshot: TelemetrySnapshot
     transport_state: TransportContinuation | None = None
+    simulator_audit_metrics: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        """Detach and freeze simulator-only evidence carried by a cached result."""
+
+        copied = dict(self.simulator_audit_metrics)
+        if any(not isinstance(name, str) or not name for name in copied):
+            raise ValueError("simulator audit metric names must be non-empty strings")
+        object.__setattr__(
+            self,
+            "simulator_audit_metrics",
+            MappingProxyType(copied),
+        )
 
 
 class StepBackend(Protocol):
@@ -168,11 +182,17 @@ class SurrogateBackend:
         self,
         network_profile: NetworkProfile,
         *,
+        transport_name: str = "simulated_reliable_stream",
         fragment_calibration: FragmentPipelineCalibration | None = None,
         transport_config: TransportModelConfig | None = None,
         compute_calibration: ComputeCalibration | None = None,
     ) -> None:
+        if transport_name not in {
+            "simulated_reliable_stream", "tcp_tls13", "quic_v1_tls13"
+        }:
+            raise ValueError("unsupported surrogate target transport")
         self.network_profile = network_profile
+        self.transport_name = transport_name
         self.fragment_calibration = fragment_calibration or FragmentPipelineCalibration()
         self.transport_config = transport_config or TransportModelConfig()
         self.compute_calibration = compute_calibration or ComputeCalibration()
@@ -198,6 +218,7 @@ class SurrogateBackend:
 
         cloned = SurrogateBackend(
             self.network_profile,
+            transport_name=self.transport_name,
             fragment_calibration=self.fragment_calibration,
             transport_config=self.transport_config,
             compute_calibration=self.compute_calibration,
@@ -315,14 +336,18 @@ class SurrogateBackend:
         snapshot = TelemetrySnapshot(
             timestamp_s=request.start_time_s + duration,
             backend=self.name,
-            transport="simulated_reliable_stream",
-            block_id=request.block_id,
+            transport=self.transport_name,
+            # This snapshot is observed after completing request.block_id and
+            # is the boundary input for the next decision.
+            block_id=request.block_id + 1,
             file_size_bytes=request.file_size_bytes,
             bytes_sent=bytes_after,
             bytes_acked=bytes_after,
             goodput_bps=goodput,
             send_rate_bps=wire_bytes * 8 / duration,
-            bandwidth_estimate_bps=transport.bandwidth_estimate_bps,
+            # The profile capacity is simulator ground truth, not a
+            # decision-time bandwidth estimate available to every backend.
+            bandwidth_estimate_bps=None,
             srtt_ms=transport.srtt_ms,
             min_rtt_ms=transport.min_rtt_ms,
             rttvar_ms=transport.rttvar_ms,
@@ -330,12 +355,18 @@ class SurrogateBackend:
             reorder_rate=transport.reorder_rate,
             duplicate_rate=transport.duplicate_rate,
             retransmissions=transport.retransmissions,
-            timeout_count=transport.timeout_count,
-            pto_count=transport.pto_count,
+            # The protocol-agnostic reliable-stream model does not establish
+            # whether a recovery event was TCP RTO or QUIC PTO.
+            timeout_count=None,
+            pto_count=None,
             cwnd_bytes=transport.final_cwnd_bytes,
-            bytes_in_flight=min(wire_bytes, transport.peak_bytes_in_flight),
-            pacing_rate_bps=transport.bandwidth_estimate_bps,
-            delivery_rate_bps=transport.delivery_rate_bps,
+            # The feedback closes only after this reliable block is fully
+            # acknowledged, so the decision-boundary in-flight value is zero.
+            # Preserve the interval peak as audit evidence under its own name.
+            bytes_in_flight=0,
+            peak_bytes_in_flight=min(wire_bytes, transport.peak_bytes_in_flight),
+            pacing_rate_bps=None,
+            delivery_rate_bps=None,
             app_feedback_delay_ms=transport.app_feedback_delay_ms,
             queue_delay_ms=transport.queue_delay_ms,
             cpu_percent=cpu_percent,
@@ -352,7 +383,22 @@ class SurrogateBackend:
             key_epoch=0,
             blocks_since_switch=0 if request.switched else request.block_id + 1,
         )
-        result = StepResult(duration, wire_bytes, compressed, cpu_s, snapshot, transport.next_state)
+        result = StepResult(
+            duration,
+            wire_bytes,
+            compressed,
+            cpu_s,
+            snapshot,
+            transport.next_state,
+            {
+                "model_bandwidth_capacity_bps": transport.bandwidth_estimate_bps,
+                "model_delivery_rate_bps": transport.delivery_rate_bps,
+                "model_timeout_count": transport.timeout_count,
+                "model_pto_count": transport.pto_count,
+                "model_pacing_proxy_bps": transport.bandwidth_estimate_bps,
+                "model_peak_bytes_in_flight": transport.peak_bytes_in_flight,
+            },
+        )
         self._transport_candidates[request] = _TransportCandidate(request, result)
         return result
 
@@ -401,7 +447,8 @@ class LoopbackMeasuredBackend:
             timestamp_s=request.start_time_s + duration,
             backend=self.name,
             transport="loopback_memory",
-            block_id=request.block_id,
+            # A completed outcome is the boundary for the next block.
+            block_id=request.block_id + 1,
             file_size_bytes=request.file_size_bytes,
             bytes_sent=bytes_after,
             bytes_acked=bytes_after,

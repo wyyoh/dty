@@ -20,6 +20,7 @@ def _task() -> dict[str, object]:
         "file_size_mib": 100,
         "data_type": "mixed",
         "repetition": 0,
+        "timeout_s": 300.0,
     }
 
 
@@ -31,7 +32,12 @@ def test_attempts_are_immutable_and_first_failure_is_retained(tmp_path: Path) ->
         task,
         attempt_number=first_number,
         attempt_dir=first_dir,
-        transfer={"status": "failed", "error": "timeout", "timed_out": True},
+        transfer={
+            "status": "failed",
+            "error": "timeout",
+            "timed_out": True,
+            "timeout_s": 300.0,
+        },
         blocks=[],
     )
     assert first["attempt_number"] == 0
@@ -40,7 +46,12 @@ def test_attempts_are_immutable_and_first_failure_is_retained(tmp_path: Path) ->
             task,
             attempt_number=first_number,
             attempt_dir=first_dir,
-            transfer={"status": "ok", "completed": True, "elapsed_s": 1.0},
+            transfer={
+                "status": "ok",
+                "completed": True,
+                "elapsed_s": 1.0,
+                "timeout_s": 300.0,
+            },
             blocks=[],
         )
 
@@ -49,7 +60,12 @@ def test_attempts_are_immutable_and_first_failure_is_retained(tmp_path: Path) ->
         task,
         attempt_number=second_number,
         attempt_dir=second_dir,
-        transfer={"status": "ok", "completed": True, "elapsed_s": 2.0},
+        transfer={
+            "status": "ok",
+            "completed": True,
+            "elapsed_s": 2.0,
+            "timeout_s": 300.0,
+        },
         blocks=[{"block_id": 0, "duration_s": 2.0}],
     )
     records = journal.records()
@@ -63,6 +79,10 @@ def test_attempts_are_immutable_and_first_failure_is_retained(tmp_path: Path) ->
     assert manifest["failed_attempt_count"] == 1
     assert "attempts" not in manifest
     assert manifest["latest_attempt"]["attempt_number"] == 1
+    failure = json.loads((tmp_path / "failures.json").read_text(encoding="utf-8"))[0]
+    assert failure["timeout_s"] == 300.0
+    assert failure["task"]["timeout_s"] == 300.0
+    assert failure["transfer"]["timeout_s"] == 300.0
 
     journal.publish_attempt_history()
     published = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
@@ -86,9 +106,21 @@ def test_resume_policy_distinguishes_completed_failed_and_unattempted(tmp_path: 
     ok = {**_task(), "task_key": "b" * 64}
     unattempted = {**_task(), "task_key": "c" * 64}
     n, directory = journal.allocate(failed)
-    journal.commit(failed, attempt_number=n, attempt_dir=directory, transfer={"status": "failed"}, blocks=[])
+    journal.commit(
+        failed,
+        attempt_number=n,
+        attempt_dir=directory,
+        transfer={"status": "failed", "timeout_s": 300.0},
+        blocks=[],
+    )
     n, directory = journal.allocate(ok)
-    journal.commit(ok, attempt_number=n, attempt_dir=directory, transfer={"status": "ok", "completed": True}, blocks=[])
+    journal.commit(
+        ok,
+        attempt_number=n,
+        attempt_dir=directory,
+        transfer={"status": "ok", "completed": True, "timeout_s": 300.0},
+        blocks=[],
+    )
 
     assert journal.should_run(failed, retry_failed=False) is False
     assert journal.should_run(failed, retry_failed=True) is True
@@ -120,3 +152,24 @@ def test_registered_source_cannot_silently_change(tmp_path: Path) -> None:
     source.write_bytes(b"changed-bytes")
     with pytest.raises((RuntimeError, ValueError), match="source"):
         journal.register_source("scenario-1", source, sha256_file(source))
+
+
+def test_attempt_and_manifest_reject_timeout_rebinding(tmp_path: Path) -> None:
+    journal = AttemptJournal(tmp_path)
+    journal.register_files([], timeout_s=300.0)
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["timeout_s"] == 300.0
+
+    with pytest.raises(RuntimeError, match="manifest timeout_s"):
+        journal.register_files([], timeout_s=600.0)
+
+    task = _task()
+    number, directory = journal.allocate(task)
+    with pytest.raises(ValueError, match="differs from its frozen task binding"):
+        journal.commit(
+            task,
+            attempt_number=number,
+            attempt_dir=directory,
+            transfer={"status": "failed", "timeout_s": 600.0},
+            blocks=[],
+        )

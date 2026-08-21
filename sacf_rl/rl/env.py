@@ -72,7 +72,14 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
         self.reward_config = reward_config or RewardConfig()
         if scenario_sampler is not None and backend is not None:
             raise ValueError("scenario_sampler requires the surrogate backend managed by the environment")
-        self.backend = backend or SurrogateBackend(self.network_profile)
+        self.backend = backend or SurrogateBackend(
+            self.network_profile,
+            transport_name=(
+                "simulated_reliable_stream"
+                if initial_scenario is None
+                else initial_scenario.transport
+            ),
+        )
         self.codec = ActionCodec()
         self.shield = SafetyShield(self.codec)
         self.state_builder = state_builder or StateBuilder(history_length=8)
@@ -112,22 +119,29 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
         return math.ceil(self.file_size_bytes / self.superblock_size)
 
     def _initial_snapshot(self) -> TelemetrySnapshot:
-        conditions = self.network_profile.conditions_at(self._profile_offset_s)
         return TelemetrySnapshot(
             timestamp_s=0.0,
             backend=self.backend.name,
-            transport="simulated_reliable_stream" if self.backend.name == "surrogate" else "loopback_memory",
+            transport=(
+                getattr(self.backend, "transport_name", "simulated_reliable_stream")
+                if self.backend.name == "surrogate"
+                else "loopback_memory"
+            ),
             block_id=0,
             file_size_bytes=self.file_size_bytes,
             bytes_sent=0,
             bytes_acked=0,
-            bandwidth_estimate_bps=conditions.bandwidth_mbps * 1_000_000 if self.backend.name == "surrogate" else None,
-            srtt_ms=2 * conditions.delay_ms if self.backend.name == "surrogate" else None,
-            min_rtt_ms=2 * conditions.delay_ms if self.backend.name == "surrogate" else None,
-            rttvar_ms=conditions.jitter_ms if self.backend.name == "surrogate" else None,
-            loss_rate=conditions.loss_rate if self.backend.name == "surrogate" else None,
-            reorder_rate=conditions.reorder_rate if self.backend.name == "surrogate" else None,
-            duplicate_rate=conditions.duplicate_rate if self.backend.name == "surrogate" else None,
+            # Link-profile capacity is hidden simulator truth, not telemetry.
+            bandwidth_estimate_bps=None,
+            # No block has completed at reset.  Keeping all block-derived
+            # transport observations missing prevents simulator truth from
+            # creating a different cold-start mask than real endpoints.
+            srtt_ms=None,
+            min_rtt_ms=None,
+            rttvar_ms=None,
+            loss_rate=None,
+            reorder_rate=None,
+            duplicate_rate=None,
             content_entropy_bits=self.entropy_bits,
             compressibility=self.compressibility,
             current_compression_id=0,
@@ -212,6 +226,7 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             self._profile_offset_s = scenario.profile_offset_s
             self.backend = SurrogateBackend(
                 self.network_profile,
+                transport_name=scenario.transport,
                 compute_calibration=ComputeCalibration(
                     cpu_load_fraction=scenario.cpu_load_fraction,
                     compression_throughput_scale=scenario.compression_throughput_scale,
@@ -291,6 +306,7 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             "wire_bytes": result.wire_bytes,
             "compressed_bytes": result.compressed_bytes,
             "duration_s": result.duration_s,
+            "simulator_audit_metrics": dict(result.simulator_audit_metrics),
             "elapsed_s": self._elapsed_s,
             "security_violations": 0,
             "scenario_id": None if self._scenario is None else self._scenario.scenario_id,

@@ -86,11 +86,13 @@ def test_quic_private_metrics_never_invent_missing_zero(
         _rtt_smoothed=0.04,
         _rtt_min=0.02,
         _rtt_variance=0.005,
+        _pto_count=7,
     )
     protocol = SimpleNamespace(_quic=SimpleNamespace(_loss=loss))
     result = telemetry_adapters.quic_read_only_snapshot(protocol)
     assert result["aioquic_version"] == "1.3.0"
     assert result["pto_count"] is None
+    assert result["pto_backoff_count"] == 7
     assert result["bytes_retrans"] is None
     assert result["delivery_rate_bps"] is None
     assert result["pacing_rate_bps"] is None
@@ -260,8 +262,10 @@ def test_block_checkpoint_and_failure_envelope_retain_partial_evidence(tmp_path:
     session = SimpleNamespace(
         policy=policy,
         initial_snapshot=SimpleNamespace(to_dict=lambda: {"block_id": 0}),
+        initial_transport_metrics={},
         trajectory_buffer=None,
         outcome_snapshots=[],
+        runtime_audit_metrics=[],
         network_profile="burst_loss",
         cql_policy=None,
         guard_registry_events=[],

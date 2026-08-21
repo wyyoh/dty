@@ -187,13 +187,6 @@ def send_file_sync(
     with source_path.open("rb") as reader:
         for block_id in range(manifest.block_count):
             plaintext = reader.read(superblock_size)
-            # ``monotonic_ns`` is backed by the coarse GetTickCount64 clock on
-            # some supported Windows/Python combinations.  A complete local
-            # block can then begin and end in the same 15.6 ms tick.  The
-            # performance counter is monotonic as well and provides the
-            # resolution required for per-block protocol evidence.
-            block_started_ns = time.perf_counter_ns()
-            framed_before = framed
             config = decision(block_id, plaintext)
             if not isinstance(config, BlockConfig):
                 raise TypeError("decision function must return BlockConfig")
@@ -203,6 +196,13 @@ def send_file_sync(
                 transport=transport_evidence,
                 real_experiment=True,
             )
+            # Policy inference is measured separately by PolicyRunner.  Start
+            # the receiver-confirmed data-plane interval after the decision so
+            # its rate/reward denominator matches the surrogate backend.
+            # ``perf_counter_ns`` also avoids the coarse GetTickCount64 clock
+            # exposed by monotonic_ns on some Windows/Python combinations.
+            block_started_ns = time.perf_counter_ns()
+            framed_before = framed
             last_config = config
             update = _update(actual_id, block_id, config)
             framed += send_sync(stream, b"U", update.to_bytes())
@@ -415,8 +415,6 @@ async def send_file_async(
     with source_path.open("rb") as source_stream:
         for block_id in range(manifest.block_count):
             plaintext = source_stream.read(superblock_size)
-            block_started_ns = time.perf_counter_ns()
-            framed_before = framed
             config = decision(block_id, plaintext)
             if not isinstance(config, BlockConfig):
                 raise TypeError("decision function must return BlockConfig")
@@ -426,6 +424,10 @@ async def send_file_async(
                 transport=transport_evidence,
                 real_experiment=True,
             )
+            # Keep policy inference outside the receiver-confirmed data-plane
+            # interval, matching the synchronous and surrogate definitions.
+            block_started_ns = time.perf_counter_ns()
+            framed_before = framed
             last_config = config
             update = _update(actual_id, block_id, config)
             framed += await send_async(writer, b"U", update.to_bytes())

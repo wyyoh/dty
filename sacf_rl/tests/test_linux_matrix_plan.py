@@ -162,3 +162,25 @@ def test_candidate_evaluation_authorization_is_explicitly_task_bound() -> None:
     authorized_q = next(task for task in authorized["tasks"] if task["method"] == "OfflineQ")
     assert plain_q["task_key"] != authorized_q["task_key"]
     assert authorized_q["candidate_evaluation_authorization_hash"] == "1" * 64
+
+
+def test_timeout_is_frozen_into_plan_and_every_deployable_task_identity() -> None:
+    kwargs = dict(
+        methods=METHODS,
+        base_seed=9,
+        git_commit="a" * 40,
+        config_hash="b" * 64,
+        model_binding_hashes={method: "c" * 64 for method in METHODS},
+        action_schema_hash="d" * 64,
+        state_schema_hash="e" * 64,
+        state_stats_hash="f" * 64,
+    )
+    plan_300 = build_matrix_plan([_condition(0)], timeout_s=300.0, **kwargs)
+    plan_600 = build_matrix_plan([_condition(0)], timeout_s=600.0, **kwargs)
+
+    assert plan_300["timeout_s"] == 300.0
+    assert {task["timeout_s"] for task in plan_300["tasks"]} == {300.0}
+    assert plan_300["plan_hash"] != plan_600["plan_hash"]
+    assert {
+        task["task_key"] for task in plan_300["tasks"]
+    }.isdisjoint(task["task_key"] for task in plan_600["tasks"])

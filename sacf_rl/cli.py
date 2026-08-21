@@ -163,6 +163,17 @@ def _load_rl_settings(path: Path | None) -> dict[str, object]:
     size_overlap = set(training_sizes) & set(evaluation_sizes)
     if size_overlap:
         raise ValueError(f"training/evaluation file sizes must be disjoint: {sorted(size_overlap)}")
+    for split in ("training", "evaluation"):
+        transports = environment.get(f"{split}_transports")
+        if (
+            not isinstance(transports, list)
+            or not transports
+            or not all(isinstance(value, str) for value in transports)
+            or set(transports) != {"tcp_tls13", "quic_v1_tls13"}
+        ):
+            raise ValueError(
+                f"environment.{split}_transports must cover tcp_tls13 and quic_v1_tls13"
+            )
     return raw
 
 
@@ -195,12 +206,15 @@ def _make_env_factory(
     configured_profiles = environment.get(f"{prefix}_profiles")
     file_sizes = environment.get(f"{prefix}_file_sizes_bytes")
     content_types = environment.get(f"{prefix}_content_types")
+    transports = environment.get(f"{prefix}_transports")
     if not isinstance(configured_profiles, list) or not all(isinstance(value, str) for value in configured_profiles):
         raise ValueError(f"environment.{prefix}_profiles must be a string list")
     if not isinstance(file_sizes, list) or not all(isinstance(value, int) for value in file_sizes):
         raise ValueError(f"environment.{prefix}_file_sizes_bytes must be an integer list")
     if not isinstance(content_types, list) or not all(isinstance(value, str) for value in content_types):
         raise ValueError(f"environment.{prefix}_content_types must be a string list")
+    if not isinstance(transports, list) or not all(isinstance(value, str) for value in transports):
+        raise ValueError(f"environment.{prefix}_transports must be a string list")
     if profile_name is not None and profile_name not in configured_profiles:
         raise ValueError(f"profile override {profile_name!r} is outside the {split} split")
     profile_names = [profile_name] if profile_name is not None else configured_profiles
@@ -209,6 +223,7 @@ def _make_env_factory(
         profile_names=profile_names,
         file_sizes_bytes=file_sizes,
         content_types=content_types,
+        transports=transports,
         split=split,
     )
 

@@ -10,9 +10,11 @@ TCP/TLS and QUIC transitions. No CQL model hash, held-out EvaluationBundle,
 gate result, or active candidate exists for the paper run at the time of this
 audit.
 
-Completed BC/PPO artifacts and their surrogate checks support data-collection
-prerequisites only. Formal CQL claims require the
-pending 288-transfer in-domain collection, offline training/freezing, separate
+The previously completed BC/PPO artifacts use telemetry schema v2 and are
+historical only. Telemetry v3 loaders reject them; new v3 normalization, BC,
+PPO and OOD artifacts are required before data collection. Formal CQL claims
+then require the pending 288-transfer in-domain collection, offline
+training/freezing, separate
 TLS and QUIC held-out authorizations, a 24-pair real-protocol EvaluationBundle,
 the fixed gate, and evidence-specific manual promotion.
 
@@ -198,7 +200,12 @@ reference, sustained goodput degradation, RTT inflation, timeout/PTO changes,
 CPU pressure, queue growth, processing/authentication failures, OOD score, and
 switching rate
 ([`risk.py`](../sacf_rl/control_plane/risk.py#L314-L416)). Guard fallback and
-the selected reason are recorded per block.
+the selected reason are recorded per block. On the current real successful-
+block path, inference, legality, FCST reference/goodput, RTT, OOD and switching
+are available. Telemetry v3 keeps timeout/PTO, CPU and queue signals null until
+stable equivalent counters exist, while authentication or decoding failures
+terminate the transfer. Those unavailable inputs therefore cannot be claimed
+as active real rollback triggers.
 
 ## Inactive-candidate evaluation authorization
 
@@ -285,9 +292,9 @@ sets the candidate ACTIVE
 [`cli.py`](../sacf_rl/cli.py#L520-L544)). A failed gate stays preserved as a
 rejected candidate; the formal matrix accepts an ACTIVE candidate only.
 
-## Current hash ledger
+## Historical v2 hash ledger
 
-The following values were mechanically verified from the frozen BC/PPO
+The following values were mechanically verified from the frozen BC/PPO v2
 artifacts produced at commit
 `62ccefadb4da052571179c6182558770cefad7d5`:
 
@@ -303,7 +310,9 @@ artifacts produced at commit
 | PPO OOD detector identity | `54a71604321d3255815f206ae8a98babf25c8e9d7355baa13843927790f46078` |
 | real receiver-duration reward schema for CQL transitions | `ddeee3a04ce7331f19fba7ad0e5f34def3cd58f1eedbc95b1fc302d53c083382` |
 
-The CQL candidate model, split manifest, CQL OOD detector, artifact manifest,
+These values are not valid telemetry-v3 inputs. The v3 freeze receives a new
+state-schema hash, state-statistics hash, model hashes and OOD identity after
+retraining. The CQL candidate model, split manifest, CQL OOD detector, artifact manifest,
 TLS authorization, QUIC authorization, joint evidence, gate configuration, and
 active-candidate hashes are pending. Record them from the generated registry
 and run artifacts when those stages complete; no values are preassigned.
@@ -325,14 +334,14 @@ with identical bindings if interrupted:
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply \
-  --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
-  --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_cql_collection.yaml \
   --output artifacts/cql-training/run-001 --apply --resume --retry-failed \
-  --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
-  --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt
+  --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+  --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt
 ```
 
 Require 288 effective completed transfers with no unexplained skip before
@@ -346,7 +355,7 @@ python scripts/export_effective_transitions.py \
 
 python -m sacf_rl offline-learn \
   --trajectories artifacts/cql-training/transitions.jsonl \
-  --state-schema artifacts/models/frozen/bc-ppo/ppo/state_schema.json \
+  --state-schema artifacts/models/frozen/bc-ppo-v3/ppo/state_schema.json \
   --registry-root artifacts/models/frozen/candidate-registry \
   --epochs 100 --seed 20260729 --timeout-s 1800
 ```

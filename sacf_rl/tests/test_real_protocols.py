@@ -192,6 +192,35 @@ def test_tcp_tls13_loopback_transfers_actual_bytes(tmp_path: Path) -> None:
         report.security_evidence.require_channel(MemoryStream(), endpoint_role="client")
 
 
+def test_block_duration_starts_after_policy_decision(tmp_path: Path) -> None:
+    source = tmp_path / "decision-source.bin"
+    destination = tmp_path / "decision-received.bin"
+    source.write_bytes(os.urandom(32 * 1024))
+    decision_finished_ns = 0
+
+    def decision(block_id: int, data: bytes):
+        nonlocal decision_finished_ns
+        config = protocol_session.default_decision(block_id, data)
+        decision_finished_ns = time.perf_counter_ns()
+        return config
+
+    report = run_tls_loopback_transfer(
+        source,
+        destination,
+        artifact_dir=tmp_path / "decision-tls-artifacts",
+        superblock_size=1048576,
+        compression_levels=LEVELS,
+        file_key=b"I" * 32,
+        security_policy=VERIFIED_TRANSPORT_POLICY,
+        decision=decision,
+    )
+    record = report.block_records[0]
+    assert decision_finished_ns > 0
+    assert record.started_monotonic_ns >= decision_finished_ns
+    assert record.completed_monotonic_ns > record.started_monotonic_ns
+    assert sha256_file(source) == sha256_file(destination)
+
+
 def test_receipt_processing_time_excludes_frame_delivery_wait(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

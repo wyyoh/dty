@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from sacf_rl.experiments.matrix_statistics import (
     build_action_timeline,
     paired_method_comparisons,
@@ -29,6 +31,7 @@ def _row(status: str, elapsed: float | None) -> dict[str, object]:
         "predictable_test_key": False,
         "profile_exposure_complete": True,
         "dynamic_claim_eligible": True,
+        "timeout_s": 10.0,
     }
     if elapsed is not None:
         row["elapsed_s"] = elapsed
@@ -54,6 +57,15 @@ def test_summary_keeps_failures_and_separates_success_only_statistics() -> None:
     assert result["success_median_bootstrap_ci_high_s"] >= 2.0
     assert result["security_claim_ineligible_runs"] == 0
     assert result["predictable_test_key_runs"] == 0
+
+
+def test_capped_statistics_reject_a_cap_outside_the_frozen_transfer_binding() -> None:
+    with pytest.raises(ValueError, match="differs from the frozen statistics cap"):
+        summarize_transfers(
+            [_row("timed_out", None)],
+            timeout_cap_s=20.0,
+            bootstrap_replicates=0,
+        )
 
 
 def test_paired_comparison_uses_identical_conditions_and_reports_missing_pairs() -> None:

@@ -224,6 +224,28 @@ def test_surrogate_cwnd_is_not_derived_from_fragment_size() -> None:
     assert large.snapshot.cwnd_bytes != 2 * 4 * 1024 * 1024
 
 
+def test_surrogate_decision_snapshot_hides_model_truth_and_uses_boundary_gauges() -> None:
+    backend = SurrogateBackend(
+        constant_profile(bandwidth=50.0, delay=20.0),
+        transport_name="tcp_tls13",
+    )
+    result = backend.execute(request(65536))
+    assert result.snapshot.transport == "tcp_tls13"
+    assert result.snapshot.block_id == 1
+    assert result.snapshot.bandwidth_estimate_bps is None
+    assert result.snapshot.pacing_rate_bps is None
+    assert result.snapshot.delivery_rate_bps is None
+    assert result.snapshot.timeout_count is None
+    assert result.snapshot.pto_count is None
+    assert result.snapshot.bytes_in_flight == 0
+    assert result.snapshot.peak_bytes_in_flight is not None
+    assert result.snapshot.peak_bytes_in_flight > 0
+    assert result.simulator_audit_metrics["model_bandwidth_capacity_bps"] == 50_000_000
+    assert result.simulator_audit_metrics["model_peak_bytes_in_flight"] == result.snapshot.peak_bytes_in_flight
+    with pytest.raises(TypeError):
+        result.simulator_audit_metrics["model_bandwidth_capacity_bps"] = 1  # type: ignore[index]
+
+
 def test_frame_overhead_and_pipeline_fill_create_a_middle_size_optimum() -> None:
     backend = SurrogateBackend(constant_profile(bandwidth=100.0, delay=20.0))
     sizes = (4096, 16384, 65536, 262144, 1048576, 4194304)

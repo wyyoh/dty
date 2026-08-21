@@ -11,6 +11,7 @@ from typing import Iterable, Mapping
 import numpy as np
 
 from sacf_rl.experiments.matrix_artifacts import atomic_write_csv, atomic_write_text
+from sacf_rl.experiments.matrix_plan import validate_timeout_s
 
 
 SUMMARY_KEYS = ("method", "transport", "network_profile", "file_size_mib", "data_type")
@@ -129,13 +130,20 @@ def summarize_transfers(
 ) -> list[dict[str, object]]:
     """Keep every effective attempt while separating success-only distributions."""
 
-    if not math.isfinite(timeout_cap_s) or timeout_cap_s <= 0:
-        raise ValueError("timeout_cap_s must be finite and positive")
+    frozen_timeout_s = validate_timeout_s(
+        timeout_cap_s,
+        label="frozen timeout_cap_s",
+    )
     if bootstrap_replicates < 0:
         raise ValueError("bootstrap_replicates must be non-negative")
     groups: dict[tuple[object, ...], list[dict[str, object]]] = defaultdict(list)
     for raw in rows:
         row = dict(raw)
+        if validate_timeout_s(
+            row.get("timeout_s"),
+            label="transfer timeout_s",
+        ) != frozen_timeout_s:
+            raise ValueError("transfer timeout_s differs from the frozen statistics cap")
         groups[tuple(row.get(key, "") for key in SUMMARY_KEYS)].append(row)
     summaries: list[dict[str, object]] = []
     for group_number, (key, values) in enumerate(
@@ -156,7 +164,11 @@ def summarize_transfers(
         for row in values:
             duration = _finite(row.get("elapsed_s"))
             completed = row.get("status") == "ok" and row.get("completed") is True
-            capped.append(min(duration, timeout_cap_s) if completed and duration is not None else timeout_cap_s)
+            capped.append(
+                min(duration, frozen_timeout_s)
+                if completed and duration is not None
+                else frozen_timeout_s
+            )
         rng = np.random.default_rng(seed + group_number)
         ci_low, ci_high = _bootstrap_median_ci(
             elapsed,
@@ -193,7 +205,7 @@ def summarize_transfers(
             "bootstrap_replicates": bootstrap_replicates,
             "p95_method": "nearest_rank",
             "capped_mean_elapsed_s": float(statistics.fmean(capped)),
-            "capped_mean_cap_s": timeout_cap_s,
+            "capped_mean_cap_s": frozen_timeout_s,
             "unknown_security_evidence_runs": sum(
                 row.get("security_evidence_complete") is not True for row in values
             ),

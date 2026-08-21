@@ -3,10 +3,11 @@
 ## Audit scope and result classes
 
 This audit separates implementation capability, completed capability checks,
-surrogate validation, and real-protocol performance measurement. The current
-WSL evidence was produced from the clean remediation baseline
-`62ccefadb4da052571179c6182558770cefad7d5`. Evaluation hardening after that
-baseline will receive a new commit. Every formal run must record its own Git
+surrogate validation, and real-protocol performance measurement. The latest
+commit-bound WSL capability and protocol evidence was produced at
+`1a6e09bab834d61a709841af243335357a9a6694`. Telemetry contract v3 is a later
+schema migration and requires a new clean commit plus new BC/PPO/CQL/OOD
+artifacts before formal measurement. Every formal run records its own Git
 commit; the run manifest is authoritative when this document and an artifact
 refer to different revisions.
 
@@ -54,18 +55,18 @@ All seven configured profiles were applied for their full durations at the
 remediation baseline. The evidence root is:
 
 ```text
-/root/research/dty/artifacts/netem_validation/62ccefa
+/root/research/dty/artifacts/netem_validation/1a6e09b
 ```
 
 | profile | configured segments | observed elapsed time | result |
 |---|---:|---:|---|
-| stable_good | 1 | 60.63 s | PASS |
-| stable_weak | 1 | 60.60 s | PASS |
-| bandwidth_drop | 3 | 50.63 s | PASS |
-| rtt_spike | 3 | 45.61 s | PASS |
-| burst_loss | 3 | 43.49 s | PASS |
-| recovery | 2 | 40.62 s | PASS |
-| mixed_mobile | 5 | 55.85 s | PASS |
+| stable_good | 1 | 60.56 s | PASS |
+| stable_weak | 1 | 60.44 s | PASS |
+| bandwidth_drop | 3 | 50.45 s | PASS |
+| rtt_spike | 3 | 45.47 s | PASS |
+| burst_loss | 3 | 43.42 s | PASS |
+| recovery | 2 | 40.39 s | PASS |
+| mixed_mobile | 5 | 55.55 s | PASS |
 
 The 18 segment records contain deterministic directional seeds, both router
 egress qdisc attestations, active probes, and verified topology cleanup. The
@@ -178,9 +179,13 @@ Shadow completion time measures the FCST execution path plus controller
 overhead; learned-policy speedup is outside that metric's interpretation.
 Guarded requires a
 schema-bound OOD detector and a context-matched FCST reference. Cold start,
-illegal proposal, inference timeout, sustained degradation, RTT/PTO event, CPU
-or queue pressure, processing failure, OOD, or excessive switching can trigger
-FCST. The exact trigger list is defined in
+illegal proposal, inference timeout, sustained degradation, RTT inflation,
+OOD, or excessive switching can trigger FCST on the current real successful-
+block path. The guard implementation also accepts timeout/PTO, CPU, queue and
+processing-failure signals when a backend supplies them with the required
+semantics. Telemetry v3 deliberately leaves those unavailable real-protocol
+signals null; authentication or decode failures terminate the transfer. The
+exact trigger implementation is defined in
 [`risk.py`](../sacf_rl/control_plane/risk.py#L314-L416). Hard safety executes
 before this risk decision and is independent of reward
 ([`safety.py`](../sacf_rl/control_plane/safety.py#L72-L181)).
@@ -249,15 +254,16 @@ identity
 
 | stage | status | authoritative evidence or required output |
 |---|---|---|
-| WSL2 preflight and dependency checks | completed at `62ccefa` | Linux-native clone `/root/research/dty` |
+| WSL2 preflight and dependency checks | completed through `1a6e09b` | Linux-native clone `/root/research/dty` |
 | seeded-netem toolchain | completed | pinned `tc` path and SHA-256 above |
-| seven-profile full-duration capability validation | completed, 7/7 PASS and 18/18 segments | `artifacts/netem_validation/62ccefa/summary.json` |
-| BC and PPO training/freezing | completed and mechanically validated at `62ccefa` | `artifacts/models/frozen/bc-ppo` |
-| held-out PPO functional evaluation | completed in surrogate only | `artifacts/models/frozen/bc-ppo/evaluation` |
-| final evaluation-code commit | pending | clean Git commit to be recorded by all later runs |
+| seven-profile full-duration capability validation | completed, 7/7 PASS and 18/18 segments | `artifacts/netem_validation/1a6e09b/summary.json` |
+| historical BC/PPO v2 freeze | archived; incompatible with telemetry v3 | `artifacts/models/frozen/bc-ppo` |
+| telemetry v3 BC/PPO training/freezing | pending after the v3 commit | new content-addressed freeze root |
+| final evaluation-code commit | pending telemetry-v3 commit | clean Git commit to be recorded by all later runs |
 | seven-profile validation against final evaluation commit | pending rerun | new commit-bound validation root |
-| FCST TLS/QUIC smoke | pending | applied WSL2 real-protocol attempt roots |
-| 100 MiB Guarded/PPO TLS and QUIC block smoke | pending | multi-block decisions with real receipts and dynamic segments |
+| FCST TLS/QUIC smoke | completed at `1a6e09b` as protocol-function evidence | `artifacts/smoke-matrix/fcst-protocol-1a6e09b` |
+| historical 100 MiB Guarded/PPO diagnostics | completed at `1a6e09b`; v2 telemetry, all fallback, excluded from claims/training | two `guarded-ppo-*-1a6e09b` roots |
+| telemetry-v3 Guarded TLS/QUIC smoke | pending after v3 model freeze | multi-block decisions with real receipts and dynamic segments |
 | real in-domain CQL transition collection | pending | 288 physical transfers under `experiment_wsl_cql_collection.yaml` |
 | CQL train, freeze, transport-scoped evaluation, gate, manual promotion | pending | registry candidate, two authorizations, 24-pair EvaluationBundle, gate record |
 | complete 140-transfer smoke matrix | pending | applied smoke run root |
@@ -266,11 +272,12 @@ identity
 | surrogate Oracle, ablations, crypto benchmark, statistics, finalization | pending | separately labelled outputs bound to the final plan/run |
 | native-Linux replication | pending follow-up | separate native-Linux result class |
 
-BC/PPO training is complete for the remediation baseline. A change to
-their schema, normalization statistics, reward definition, training data, or
-evaluation commit requires a new freeze or an explicit cross-commit binding
-review. The final evaluation commit remains distinct from their training
-commit and is recorded separately in the matrix plan and run manifests.
+The freeze created at `62ccefa` uses telemetry schema v2. It remains immutable
+historical evidence and is rejected by v3 loaders. Telemetry v3 changes the
+feature order, dimensions, missing-value pattern, and normalization domain;
+BC/PPO normalization, models and OOD evidence must therefore be regenerated.
+Formal CQL collection and matrix execution remain blocked until that new
+freeze is complete.
 
 ## Reproducible command sequence
 
@@ -290,6 +297,22 @@ git diff --check
 test -z "$(git status --porcelain)"
 ```
 
+Generated models, validation evidence and matrix roots must not make the
+working tree dirty while the formal runner is active.  Keep them in an
+external directory, or exclude the repository-local artifact root only in
+this clone.  The clone-local rule does not change the shared `.gitignore` and
+does not affect already tracked historical artifacts:
+
+```bash
+grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
+git check-ignore -q artifacts/new-formal-evidence
+test -z "$(git status --porcelain)"
+```
+
+After finalization and manifest verification, publish selected evidence
+deliberately (for example as a release asset, or with an explicit
+`git add -f`).  Do not remove the local exclusion during an active run.
+
 Revalidate all profiles after freezing the final evaluation commit:
 
 ```bash
@@ -298,28 +321,25 @@ python scripts/validate_wsl2_netem_profiles.py \
   --hold-full-duration
 ```
 
-The completed BC/PPO training command was:
+The telemetry-v3 BC/PPO training command is:
 
 ```bash
 python -m sacf_rl train \
   --config sacf_rl/configs/rl.yaml \
-  --output artifacts/models/frozen/bc-ppo \
+  --output artifacts/models/frozen/bc-ppo-v3 \
   --mode all --seed 20260729 \
   --teacher-episodes 128 --bc-epochs 50 --timesteps 100000
 ```
 
-The frozen primary model hashes are:
-
-```text
-BC  bc_model.pt  f9e8ce2e9835fa034ebaea5ab43be3648de28d4256f73a72bc8f9e35aabcc457
-PPO model.zip     b7567cbde6c1daa223a44249b29f06300d71f20a4208a9f308b3db724ec6294c
-```
+The v3 model and normalization hashes are assigned only after this command
+finishes and the freeze manifest passes independent verification. The former
+v2 hashes must not be supplied to a v3 real-protocol run.
 
 Run the two-transport FCST smoke and the separate multi-block Guarded
 checks before collection or matrices:
 
 ```bash
-PPO=artifacts/models/frozen/bc-ppo/ppo
+PPO=artifacts/models/frozen/bc-ppo-v3/ppo
 
 python -m sacf_rl linux-netem \
   --config sacf_rl/configs/experiment_wsl_protocol_smoke.yaml \
@@ -356,8 +376,8 @@ for stage in smoke medium full; do
   python -m sacf_rl linux-netem \
     --config "sacf_rl/configs/experiment_wsl_${stage}.yaml" \
     --output "artifacts/${stage}-matrix/run-001" --apply \
-    --ppo-model-dir artifacts/models/frozen/bc-ppo/ppo \
-    --bc-model-path artifacts/models/frozen/bc-ppo/bc/bc_model.pt \
+    --ppo-model-dir artifacts/models/frozen/bc-ppo-v3/ppo \
+    --bc-model-path artifacts/models/frozen/bc-ppo-v3/bc/bc_model.pt \
     --candidate-registry-root artifacts/models/frozen/candidate-registry \
     --candidate-id <active-candidate-id>
 done
