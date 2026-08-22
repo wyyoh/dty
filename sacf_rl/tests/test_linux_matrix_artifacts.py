@@ -7,6 +7,7 @@ import pytest
 
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.experiments.matrix_artifacts import AttemptJournal, RunLock
+from sacf_rl.experiments.matrix_plan import TASK_IDENTITY_FIELDS, TASK_PROJECT_SCOPE_FIELDS
 
 
 def _task() -> dict[str, object]:
@@ -173,3 +174,80 @@ def test_attempt_and_manifest_reject_timeout_rebinding(tmp_path: Path) -> None:
             transfer={"status": "failed", "timeout_s": 600.0},
             blocks=[],
         )
+
+
+def test_attempt_rejects_missing_or_changed_formal_task_bindings(tmp_path: Path) -> None:
+    task = {
+        **_task(),
+        "git_commit": "c" * 40,
+        "config_hash": "1" * 64,
+        "project_config_hash": "2" * 64,
+        "security_policy_hash": "3" * 64,
+        "condition_hash": "4" * 64,
+        "model_binding_hash": "5" * 64,
+        "action_schema_hash": "6" * 64,
+        "state_schema_hash": "7" * 64,
+        "state_stats_hash": "8" * 64,
+        "candidate_evaluation_authorization_hash": None,
+    }
+    journal = AttemptJournal(tmp_path)
+    number, directory = journal.allocate(task)
+    binding_fields = (*TASK_IDENTITY_FIELDS, *TASK_PROJECT_SCOPE_FIELDS)
+    transfer = {field: task[field] for field in binding_fields}
+    transfer.update({"status": "ok", "completed": True})
+
+    partial_scope_task = dict(task)
+    partial_scope_task.pop("security_policy_hash")
+    with pytest.raises(ValueError, match="project/security scope binding is incomplete"):
+        journal.commit(
+            partial_scope_task,
+            attempt_number=number,
+            attempt_dir=directory,
+            transfer=transfer,
+            blocks=[],
+        )
+
+    incomplete_identity_task = dict(task)
+    incomplete_identity_task.pop("condition_hash")
+    poisoned_transfer = dict(transfer)
+    poisoned_transfer["condition_hash"] = None
+    with pytest.raises(ValueError, match="identity binding omits fields: condition_hash"):
+        journal.commit(
+            incomplete_identity_task,
+            attempt_number=number,
+            attempt_dir=directory,
+            transfer=poisoned_transfer,
+            blocks=[],
+        )
+
+    missing = dict(transfer)
+    missing.pop("project_config_hash")
+    with pytest.raises(ValueError, match="transfer identity differs"):
+        journal.commit(
+            task,
+            attempt_number=number,
+            attempt_dir=directory,
+            transfer=missing,
+            blocks=[],
+        )
+
+    changed = dict(transfer)
+    changed["security_policy_hash"] = "9" * 64
+    with pytest.raises(ValueError, match="transfer identity differs"):
+        journal.commit(
+            task,
+            attempt_number=number,
+            attempt_dir=directory,
+            transfer=changed,
+            blocks=[],
+        )
+
+    record = journal.commit(
+        task,
+        attempt_number=number,
+        attempt_dir=directory,
+        transfer=transfer,
+        blocks=[],
+    )
+    assert record["transfer"]["project_config_hash"] == task["project_config_hash"]
+    assert record["transfer"]["security_policy_hash"] == task["security_policy_hash"]

@@ -87,6 +87,22 @@ _SCENARIO_REFERENCE_FIELDS = (
     "domain_label",
     "comparison_seed",
 )
+_TASK_RESULT_BINDING_FIELDS = (
+    "git_commit",
+    "config_hash",
+    "project_config_hash",
+    "security_policy_hash",
+    "model_binding_hash",
+    "action_schema_hash",
+    "state_schema_hash",
+    "state_stats_hash",
+)
+
+
+def _task_result_bindings(task: Mapping[str, object]) -> dict[str, object]:
+    """Copy every frozen task binding required by result consumers."""
+
+    return {field: task[field] for field in _TASK_RESULT_BINDING_FIELDS}
 
 
 def _remote_endpoint_command() -> list[str]:
@@ -1609,12 +1625,7 @@ def _execute_task(
         "environment_binding_hash": platform_metadata.get("environment_binding_hash"),
         "network_execution": "linux_netns_veth_tc_netem",
         "measurement_class": "controlled_emulation",
-        "git_commit": task["git_commit"],
-        "config_hash": task["config_hash"],
-        "model_binding_hash": task["model_binding_hash"],
-        "action_schema_hash": task["action_schema_hash"],
-        "state_schema_hash": task["state_schema_hash"],
-        "state_stats_hash": task["state_stats_hash"],
+        **_task_result_bindings(task),
         "reward_schema_hash": DURATION_REWARD_SCHEMA_HASH,
         "timeout_s": timeout_s,
         "source_cache_path": str(source),
@@ -1887,6 +1898,7 @@ def _execute_task(
         return failed("endpoint completion or verified security evidence is invalid")
     if (
         payload.get("execution_scope") != "linux_three_namespace_netem"
+        or server_payload.get("execution_scope") != "linux_three_namespace_netem"
         or payload.get("network_profile") != profile_name
         or payload.get("candidate_id") != metadata["candidate_id"]
         or payload.get("candidate_evaluation_authorization_hash")

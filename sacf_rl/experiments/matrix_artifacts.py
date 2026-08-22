@@ -21,6 +21,8 @@ import psutil
 
 from sacf_rl.common.hashing import sha256_file
 from sacf_rl.experiments.matrix_plan import (
+    TASK_PROJECT_SCOPE_FIELDS,
+    canonical_task_binding,
     canonical_json_bytes,
     domain_hash,
     validate_timeout_s,
@@ -353,6 +355,13 @@ class AttemptJournal:
         path = attempt_dir / "attempt.json"
         if path.exists():
             raise FileExistsError(path)
+        if any(field in task for field in TASK_PROJECT_SCOPE_FIELDS):
+            frozen_binding = canonical_task_binding(task)
+            if any(
+                field not in transfer or transfer[field] != value
+                for field, value in frozen_binding.items()
+            ):
+                raise ValueError("transfer identity differs from its frozen task binding")
         task_timeout = task.get("timeout_s")
         transfer_timeout = transfer.get("timeout_s")
         if task_timeout is not None or transfer_timeout is not None:

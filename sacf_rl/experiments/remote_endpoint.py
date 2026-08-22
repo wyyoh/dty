@@ -978,6 +978,7 @@ def tls_server(args: argparse.Namespace) -> int:
             "result": asdict(result),
             "security_evidence": _security_evidence_payload(evidence, runtime),
             "transport_runtime": runtime,
+            "execution_scope": args.execution_scope,
             "scenario": scenario,
         }
         _write_result(args.result_json, payload)
@@ -1309,6 +1310,7 @@ async def _quic_server(args: argparse.Namespace) -> dict[str, object]:
         "result": asdict(result),
         "security_evidence": _security_evidence_payload(evidence, runtime),
         "transport_runtime": runtime,
+        "execution_scope": args.execution_scope,
         "scenario": _scenario_payload(args),
     }
 

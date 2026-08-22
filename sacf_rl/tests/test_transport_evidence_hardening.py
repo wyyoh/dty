@@ -328,6 +328,7 @@ def test_block_checkpoint_and_failure_envelope_retain_partial_evidence(tmp_path:
     assert checkpoint_writer.completed_writes == 1
     partial = __import__("json").loads(result_path.read_text(encoding="utf-8"))
     assert partial["status"] == "partial"
+    assert partial["execution_scope"] == "linux_three_namespace_netem"
     assert partial["completed_blocks"] == 1
     assert partial["block_records"][0]["receipt"]["block_sha256"] == "d" * 64
     assert trajectory_path.is_file()
@@ -342,6 +343,7 @@ def test_block_checkpoint_and_failure_envelope_retain_partial_evidence(tmp_path:
     )
     failed = __import__("json").loads(result_path.read_text(encoding="utf-8"))
     assert failed["status"] == "failed"
+    assert failed["execution_scope"] == "linux_three_namespace_netem"
     assert failed["partial"] is True
     assert failed["completed_blocks"] == 1
     assert failed["block_records"] == partial["block_records"]

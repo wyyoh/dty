@@ -581,7 +581,7 @@ def test_remote_tls_endpoints_execute_two_closed_loop_blocks(tmp_path: Path) -> 
         key_file=key_file,
         result_json=tmp_path / "server.json",
         timeout_s=30.0,
-        execution_scope="remote_unshaped_validation",
+        execution_scope="linux_three_namespace_netem",
     )
     errors: list[BaseException] = []
 
@@ -615,7 +615,7 @@ def test_remote_tls_endpoints_execute_two_closed_loop_blocks(tmp_path: Path) -> 
         bc_model_path=None,
         ood_detector_path=None,
         timeout_s=30.0,
-        execution_scope="remote_unshaped_validation",
+        execution_scope="linux_three_namespace_netem",
     )
     assert tls_client(client_args) == 0
     thread.join(timeout=30)
@@ -626,7 +626,7 @@ def test_remote_tls_endpoints_execute_two_closed_loop_blocks(tmp_path: Path) -> 
     assert len(payload["decisions"]) == 2
     assert len(payload["block_records"]) == 2
     assert len(payload["transitions"]) == 2
-    assert payload["execution_scope"] == "remote_unshaped_validation"
+    assert payload["execution_scope"] == "linux_three_namespace_netem"
     assert payload["scenario"] == SCENARIO_REFERENCE
     assert {record["scenario_id"] for record in payload["transitions"]} == {
         SCENARIO_REFERENCE["scenario_id"]
@@ -634,6 +634,7 @@ def test_remote_tls_endpoints_execute_two_closed_loop_blocks(tmp_path: Path) -> 
     assert payload["security_evidence"]["endpoint_role"] == "client"
     assert payload["security_evidence"]["peer_identity_verified"] is True
     server_payload = json.loads((tmp_path / "server.json").read_text(encoding="utf-8"))
+    assert server_payload["execution_scope"] == "linux_three_namespace_netem"
     assert server_payload["scenario"] == SCENARIO_REFERENCE
     assert server_payload["security_evidence"]["endpoint_role"] == "server"
     assert server_payload["security_evidence"]["peer_identity_verified"] is False
@@ -669,6 +670,7 @@ def test_remote_quic_endpoints_preserve_receiver_confirmed_evidence(tmp_path: Pa
         key_file=key_file,
         result_json=tmp_path / "server.json",
         timeout_s=30.0,
+        execution_scope="linux_three_namespace_netem",
     )
     errors: list[BaseException] = []
 
@@ -702,7 +704,7 @@ def test_remote_quic_endpoints_preserve_receiver_confirmed_evidence(tmp_path: Pa
         bc_model_path=None,
         ood_detector_path=None,
         timeout_s=30.0,
-        execution_scope="remote_unshaped_validation",
+        execution_scope="linux_three_namespace_netem",
         qlog=tmp_path / "client.qlog.json",
     )
     assert quic_client(client_args) == 0
@@ -724,6 +726,7 @@ def test_remote_quic_endpoints_preserve_receiver_confirmed_evidence(tmp_path: Pa
     assert payload["transport_runtime"]["version_pin_enforced"] is True
     assert payload["transport_runtime"]["aioquic_version"] == "1.3.0"
     server_payload = json.loads((tmp_path / "server.json").read_text(encoding="utf-8"))
+    assert server_payload["execution_scope"] == "linux_three_namespace_netem"
     assert server_payload["scenario"] == SCENARIO_REFERENCE
     assert server_payload["security_evidence"]["endpoint_role"] == "server"
     assert server_payload["security_evidence"]["peer_identity_verified"] is False

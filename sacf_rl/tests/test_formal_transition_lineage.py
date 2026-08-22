@@ -144,6 +144,7 @@ def _formal_run(
             attempt_number=number,
             attempt_dir=attempt_dir,
             transfer={
+                **task,
                 "transfer_id": transfer_id,
                 "status": "ok",
                 "completed": True,

@@ -18,6 +18,7 @@ from sacf_rl.experiments.linux_netem_runner import (
     SECURITY_POLICY_HASH_DOMAIN,
     _append_model_args,
     _remote_endpoint_command,
+    _task_result_bindings,
     build_parser,
     run,
 )
@@ -55,6 +56,253 @@ def test_remote_endpoint_command_preserves_venv_symlink_and_is_absolute(
     ]
     assert Path(command[0]).is_symlink()
     assert Path(command[0]).resolve() == base_python
+
+
+def test_task_result_bindings_include_project_and_security_scope() -> None:
+    task = {
+        "git_commit": "c" * 40,
+        "config_hash": "1" * 64,
+        "project_config_hash": "2" * 64,
+        "security_policy_hash": "3" * 64,
+        "model_binding_hash": "4" * 64,
+        "action_schema_hash": "5" * 64,
+        "state_schema_hash": "6" * 64,
+        "state_stats_hash": "7" * 64,
+    }
+
+    assert _task_result_bindings(task) == task
+
+
+@pytest.mark.parametrize(
+    ("server_scope", "expected_status"),
+    [
+        pytest.param(None, "failed", id="missing"),
+        pytest.param("remote_unshaped_validation", "failed", id="wrong"),
+        pytest.param("linux_three_namespace_netem", "ok", id="correct"),
+    ],
+)
+def test_execute_task_fails_closed_on_server_scope_and_preserves_formal_bindings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    server_scope: str | None,
+    expected_status: str,
+) -> None:
+    from sacf_rl.experiments import linux_netem_runner
+
+    scenario = {
+        "scenario_id": "a" * 64,
+        "condition_hash": "b" * 64,
+        "condition_hash_domain": "test-condition-v1",
+        "netem_schedule_hash": "c" * 64,
+        "netem_schedule_hash_domain": "test-schedule-v1",
+        "domain_label": "held_out",
+        "comparison_seed": 17,
+    }
+    task = {
+        **scenario,
+        "task_key": "d" * 64,
+        "global_index": 0,
+        "method": "FCST",
+        "method_order_index": 0,
+        "method_order": ["FCST"],
+        "transport": "tls",
+        "network_profile": "stable_good",
+        "file_size_mib": 1,
+        "data_type": "mixed",
+        "repetition": 0,
+        "git_commit": "e" * 40,
+        "config_hash": "1" * 64,
+        "project_config_hash": "2" * 64,
+        "security_policy_hash": "3" * 64,
+        "model_binding_hash": "4" * 64,
+        "action_schema_hash": "5" * 64,
+        "state_schema_hash": "6" * 64,
+        "state_stats_hash": "7" * 64,
+        "candidate_evaluation_authorization_hash": None,
+        "timeout_s": 30.0,
+    }
+    attempt_dir = tmp_path / "attempt"
+    attempt_dir.mkdir()
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"scope-binding-fixture")
+    source_hash = sha256_file(source)
+    destination = attempt_dir / "received.bin"
+    destination.write_bytes(source.read_bytes())
+
+    endpoint_result = {
+        "completed": True,
+        "source_sha256": source_hash,
+        "destination_sha256": source_hash,
+    }
+    client_payload = {
+        "status": "ok",
+        "scenario": scenario,
+        "ablation": None,
+        "result": endpoint_result,
+        "security_evidence": {"fixture": "client"},
+        "execution_scope": "linux_three_namespace_netem",
+        "network_profile": task["network_profile"],
+        "candidate_id": None,
+        "candidate_evaluation_authorization_hash": None,
+        "timing": {
+            "profile_conditioned_monotonic_ns": 1,
+            "client_handshake_start_monotonic_ns": 2,
+            "client_handshake_end_monotonic_ns": 3,
+            "profile_start_monotonic_ns": 4,
+            "client_transfer_start_monotonic_ns": 5,
+        },
+        "pre_telemetry": {},
+        "blocks": 1,
+        "block_records": [{}],
+        "decisions": [{"executed_action_id": 0, "inference_ms": 0.1}],
+        "transitions": [{"scenario_id": scenario["scenario_id"]}],
+        "elapsed_s": 1.0,
+    }
+    server_payload = {
+        "status": "ok",
+        "scenario": scenario,
+        "result": {**endpoint_result, "blocks_completed": 1},
+        "security_evidence": {"fixture": "server"},
+    }
+    if server_scope is not None:
+        server_payload["execution_scope"] = server_scope
+
+    class FinishedProcess:
+        returncode = 0
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, *, timeout: float | None = None) -> int:
+            del timeout
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    def popen(command: list[str], **_kwargs: object) -> FinishedProcess:
+        payload = server_payload if "tls-server" in command else client_payload
+        name = "server.json" if "tls-server" in command else "client.json"
+        (attempt_dir / name).write_text(json.dumps(payload), encoding="utf-8")
+        return FinishedProcess()
+
+    class FixtureScheduler:
+        error = None
+        events: list[dict[str, object]] = []
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    class FixtureKeyProvider:
+        def provide(self, *, transfer_id: str) -> SimpleNamespace:
+            del transfer_id
+            return SimpleNamespace(
+                key=b"K" * 32,
+                provenance=SimpleNamespace(
+                    mode="secure_random",
+                    predictable=False,
+                    security_claim_eligible=True,
+                ),
+            )
+
+    class FixtureTopology:
+        server_ip = "10.203.2.2"
+        server = "fixture-server"
+        client = "fixture-client"
+
+        def condition_commands(
+            self,
+            _conditions: object,
+            *,
+            random_seed: int,
+        ) -> list[list[str]]:
+            assert random_seed > 0
+            return []
+
+        def namespace_command(self, _namespace: str, command: list[str]) -> list[str]:
+            return command
+
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "load_experiment_config",
+        lambda _path: SimpleNamespace(key_mode="secure_random", superblock_size=1024),
+    )
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "experiment_key_provider",
+        lambda *_args, **_kwargs: FixtureKeyProvider(),
+    )
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "_create_key_memfd",
+        lambda *_args: os.open(source, os.O_RDONLY),
+    )
+    monkeypatch.setattr(linux_netem_runner, "_wait_for_server_ready", lambda *_args: None)
+    monkeypatch.setattr(linux_netem_runner, "_ProfileScheduler", FixtureScheduler)
+    monkeypatch.setattr(linux_netem_runner.subprocess, "Popen", popen)
+    monkeypatch.setattr(linux_netem_runner, "_security_evidence_complete", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "_flatten_blocks",
+        lambda *_args, **_kwargs: [{"block_id": 0}],
+    )
+    monkeypatch.setattr(
+        linux_netem_runner,
+        "_profile_exposure_evidence",
+        lambda *_args, **_kwargs: {
+            "profile_exposure_complete": True,
+            "dynamic_claim_eligible": True,
+            "netem_segments_expected": 1,
+            "netem_segments_observed": 1,
+        },
+    )
+
+    transfer, blocks = linux_netem_runner._execute_task(
+        argparse.Namespace(
+            config=tmp_path / "config.yaml",
+            project_config=None,
+            candidate_registry_root=None,
+            candidate_id=None,
+        ),
+        topology=FixtureTopology(),
+        profile=SimpleNamespace(segments=(SimpleNamespace(conditions={}),)),
+        scenario=scenario,
+        task=task,
+        attempt_number=0,
+        attempt_dir=attempt_dir,
+        source=source,
+        source_hash=source_hash,
+        certificates=SimpleNamespace(
+            certificate=tmp_path / "certificate.pem",
+            private_key=tmp_path / "private-key.pem",
+        ),
+        platform_metadata={
+            "platform_class": "WSL2",
+            "environment_binding_hash": "8" * 64,
+        },
+        ablation_spec=None,
+    )
+
+    assert transfer["status"] == expected_status
+    assert transfer["project_config_hash"] == task["project_config_hash"]
+    assert transfer["security_policy_hash"] == task["security_policy_hash"]
+    if expected_status == "failed":
+        assert blocks == []
+        assert transfer["error"] == (
+            "remote scope, profile, candidate, or evaluation authorization mismatch"
+        )
+    else:
+        assert transfer["completed"] is True
+        assert blocks == [{"block_id": 0}]
 
 
 def test_top_level_cli_wires_resume_retry_and_matrix_filters(tmp_path: Path) -> None:
