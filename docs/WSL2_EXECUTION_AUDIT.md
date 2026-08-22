@@ -86,6 +86,18 @@ The no-residue conclusion is supported by the registered cleanup link probes
 and a separate live namespace/veth/root-qdisc check. These limits do not alter
 the seeded qdisc capability result.
 
+For a new formal gate, `summary.json` is no longer sufficient. The validator
+publishes an exclusive root `manifest.json` whose reusable verifier checks the
+clean expected commit and live source/config/tool bindings, exact invocation,
+resolved seven-profile/18-segment plan, child raw and canonical hashes,
+semantic seed/qdisc/offload/ping/hold/cleanup evidence, and the exact regular
+file and directory closure. Formal eligibility additionally fixes seed
+`20260729`, probe count `20`, the documented profile order, and full-duration
+holds measured from the post-apply monotonic timestamp. Subset runs remain
+diagnostic and are explicitly ineligible. Any older evidence root that lacks
+this root envelope must not be upgraded by inference; rerun it from the final
+clean commit.
+
 ## Three-namespace data path
 
 `LinuxNetemTopology` owns three network namespaces and two veth pairs:
@@ -306,27 +318,24 @@ git diff --check
 test -z "$(git status --porcelain)"
 ```
 
-Generated models, validation evidence and matrix roots must not make the
-working tree dirty while the formal runner is active.  Keep them in an
-external directory, or exclude the repository-local artifact root only in
-this clone.  The clone-local rule does not change the shared `.gitignore` and
-does not affect already tracked historical artifacts:
-
-```bash
-grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
-git check-ignore -q artifacts/new-formal-evidence
-test -z "$(git status --porcelain)"
-```
-
-After finalization and manifest verification, publish selected evidence
-deliberately (for example as a release asset, or with an explicit
-`git add -f`).  Do not remove the local exclusion during an active run.
+Keep model and applied-matrix output outside the repository whenever that
+runner enforces a global clean-tree invariant. The seven-profile validator is
+more narrowly scoped and does not require an `/artifacts/` ignore rule: its
+preflight requires a globally clean tree before the fresh output root exists,
+and its end/live checks allow only untracked files below that exact resolved
+output root. Tracked changes, untracked prefix siblings, and all other
+untracked paths fail closed. Publish selected evidence only after manifest
+verification.
 
 Revalidate all profiles after freezing the final evaluation commit:
 
 ```bash
 python scripts/validate_wsl2_netem_profiles.py \
+  --profiles-config sacf_rl/configs/network_profiles.yaml \
   --output artifacts/netem_validation/<final-commit> \
+  --profiles stable_good stable_weak bandwidth_drop rtt_spike burst_loss recovery mixed_mobile \
+  --seed 20260729 \
+  --probe-count 20 \
   --hold-full-duration
 ```
 

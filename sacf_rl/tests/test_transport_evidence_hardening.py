@@ -219,18 +219,18 @@ def test_setup_failure_removes_only_created_root_veths_and_namespaces(
 
     def fake_run(command: tuple[str, ...], *, check: bool = True) -> subprocess.CompletedProcess[str]:
         calls.append(command)
-        if command[:4] == ("ip", "link", "add", "leaks0"):
+        if command[:4] == ("/sbin/ip", "link", "add", "leaks0"):
             raise subprocess.CalledProcessError(2, command, stderr="synthetic failure")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(topology, "_run", fake_run)
     with pytest.raises(subprocess.CalledProcessError):
         topology.__enter__()
-    assert ("ip", "link", "del", "leakc0") in calls
-    assert ("ip", "link", "del", "leakrc") in calls
-    assert ("ip", "netns", "del", "leakc") in calls
-    assert ("ip", "netns", "del", "leakr") in calls
-    assert ("ip", "netns", "del", "leaks") in calls
+    assert ("/sbin/ip", "link", "del", "leakc0") in calls
+    assert ("/sbin/ip", "link", "del", "leakrc") in calls
+    assert ("/sbin/ip", "netns", "del", "leakc") in calls
+    assert ("/sbin/ip", "netns", "del", "leakr") in calls
+    assert ("/sbin/ip", "netns", "del", "leaks") in calls
 
 
 def test_block_checkpoint_and_failure_envelope_retain_partial_evidence(tmp_path: Path) -> None:

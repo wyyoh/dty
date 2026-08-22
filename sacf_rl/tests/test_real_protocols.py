@@ -322,7 +322,17 @@ def test_linux_netem_plan_uses_three_namespaces_and_shapes_both_directions() -> 
 
 def test_linux_netem_does_not_delete_a_preexisting_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     topology = LinuxNetemTopology("owned", apply=True)
-    topology.capability = NetemCapability(True, True, True, "/sbin/ip", "/sbin/tc", "")
+    topology.capability = NetemCapability(
+        True,
+        True,
+        True,
+        "/sbin/ip",
+        "/sbin/tc",
+        "",
+        "/bin/ping",
+        "/sbin/sysctl",
+        "/sbin/ethtool",
+    )
     commands: list[tuple[str, ...]] = []
 
     def fail_first_create(command: tuple[str, ...], *, check: bool = True) -> None:
@@ -332,7 +342,7 @@ def test_linux_netem_does_not_delete_a_preexisting_namespace(monkeypatch: pytest
     monkeypatch.setattr(topology, "_run", fail_first_create)
     with pytest.raises(subprocess.CalledProcessError):
         topology.__enter__()
-    assert commands == [("ip", "netns", "add", "ownedc")]
+    assert commands == [("/sbin/ip", "netns", "add", "ownedc")]
 
 
 def test_linux_netem_dry_run_never_creates_performance_rows(tmp_path: Path) -> None:

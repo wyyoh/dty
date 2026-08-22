@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import re
 import shlex
@@ -67,7 +67,10 @@ def _configured_tc_binary() -> tuple[str | None, str | None]:
     configured = os.environ.get(_TC_BINARY_ENV)
     if configured is None:
         discovered = shutil.which("tc")
-        return discovered, None if discovered else "tc command is unavailable"
+        return (
+            None if discovered is None else str(Path(discovered).resolve()),
+            None if discovered else "tc command is unavailable",
+        )
     if not configured.strip():
         return None, f"{_TC_BINARY_ENV} is set but empty; system tc fallback is disabled"
     candidate = Path(configured).expanduser()
@@ -89,6 +92,19 @@ def _sha256_path(path: str) -> str:
     return digest.hexdigest()
 
 
+def _require_absolute_tools(tools: dict[str, str | None]) -> None:
+    malformed = sorted(
+        name
+        for name, path in tools.items()
+        if path is None or "\\" in path or not PurePosixPath(path).is_absolute()
+    )
+    if malformed:
+        raise RuntimeError(
+            "netem apply mode requires absolute capability tool paths: "
+            + ", ".join(malformed)
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class NetemCapability:
     supported: bool
@@ -105,11 +121,16 @@ class NetemCapability:
 def detect_netem_capability() -> NetemCapability:
     is_linux = platform.system() == "Linux"
     is_root = bool(is_linux and hasattr(os, "geteuid") and os.geteuid() == 0)
-    ip_path = shutil.which("ip")
+
+    def resolved_tool(name: str) -> str | None:
+        discovered = shutil.which(name)
+        return None if discovered is None else str(Path(discovered).resolve())
+
+    ip_path = resolved_tool("ip")
     tc_path, tc_error = _configured_tc_binary()
-    ping_path = shutil.which("ping")
-    sysctl_path = shutil.which("sysctl")
-    ethtool_path = shutil.which("ethtool")
+    ping_path = resolved_tool("ping")
+    sysctl_path = resolved_tool("sysctl")
+    ethtool_path = resolved_tool("ethtool")
     reasons: list[str] = []
     if not is_linux:
         reasons.append("Linux is required")
@@ -151,21 +172,35 @@ class NetemNamespace:
         self.capability = detect_netem_capability()
         self._created = False
 
+    @property
+    def ip_binary(self) -> str:
+        return self.capability.ip_path or "ip"
+
+    @property
+    def tc_binary(self) -> str:
+        return self.capability.tc_path or "tc"
+
+    def _ns(self, *command: str) -> tuple[str, ...]:
+        if not command:
+            raise ValueError("namespace command must not be empty")
+        inner = (self.ip_binary, *command[1:]) if command[0] == "ip" else command
+        return (self.ip_binary, "netns", "exec", self.name, *inner)
+
     def setup_commands(self) -> tuple[tuple[str, ...], ...]:
         return (
-            ("ip", "netns", "add", self.name),
-            ("ip", "link", "add", self.host_veth, "type", "veth", "peer", "name", self.ns_veth),
-            ("ip", "link", "set", self.ns_veth, "netns", self.name),
-            ("ip", "addr", "add", "10.231.0.1/24", "dev", self.host_veth),
-            ("ip", "link", "set", self.host_veth, "up"),
-            ("ip", "netns", "exec", self.name, "ip", "addr", "add", "10.231.0.2/24", "dev", self.ns_veth),
-            ("ip", "netns", "exec", self.name, "ip", "link", "set", self.ns_veth, "up"),
-            ("ip", "netns", "exec", self.name, "ip", "link", "set", "lo", "up"),
+            (self.ip_binary, "netns", "add", self.name),
+            (self.ip_binary, "link", "add", self.host_veth, "type", "veth", "peer", "name", self.ns_veth),
+            (self.ip_binary, "link", "set", self.ns_veth, "netns", self.name),
+            (self.ip_binary, "addr", "add", "10.231.0.1/24", "dev", self.host_veth),
+            (self.ip_binary, "link", "set", self.host_veth, "up"),
+            self._ns("ip", "addr", "add", "10.231.0.2/24", "dev", self.ns_veth),
+            self._ns("ip", "link", "set", self.ns_veth, "up"),
+            self._ns("ip", "link", "set", "lo", "up"),
         )
 
     def condition_command(self, conditions: NetworkConditions) -> tuple[str, ...]:
         return (
-            self.capability.tc_path or "tc",
+            self.tc_binary,
             "qdisc", "replace", "dev", self.host_veth, "root", "netem",
             "rate", f"{conditions.bandwidth_mbps:.6f}mbit",
             "delay", f"{conditions.delay_ms:.3f}ms", f"{conditions.jitter_ms:.3f}ms",
@@ -176,8 +211,8 @@ class NetemNamespace:
 
     def cleanup_commands(self) -> tuple[tuple[str, ...], ...]:
         return (
-            ("ip", "link", "del", self.host_veth),
-            ("ip", "netns", "del", self.name),
+            (self.ip_binary, "link", "del", self.host_veth),
+            (self.ip_binary, "netns", "del", self.name),
         )
 
     def printable_plan(self, conditions: NetworkConditions) -> str:
@@ -193,6 +228,9 @@ class NetemNamespace:
             return self
         if not self.capability.supported:
             raise RuntimeError(f"netem is unavailable: {self.capability.reason}")
+        _require_absolute_tools(
+            {"ip": self.capability.ip_path, "tc": self.capability.tc_path}
+        )
         try:
             for command in self.setup_commands():
                 self._run(command)
@@ -249,13 +287,52 @@ class LinuxNetemTopology:
         self._last_condition_evidence: dict[str, object] | None = None
         self._cleanup_evidence: dict[str, object] = {}
 
-    @staticmethod
-    def _ns(namespace: str, *command: str) -> tuple[str, ...]:
-        return ("ip", "netns", "exec", namespace, *command)
+    @property
+    def ip_binary(self) -> str:
+        return self.capability.ip_path or "ip"
 
     @property
     def tc_binary(self) -> str:
         return self.capability.tc_path or "tc"
+
+    @property
+    def ping_binary(self) -> str:
+        return self.capability.ping_path or "ping"
+
+    @property
+    def sysctl_binary(self) -> str:
+        return self.capability.sysctl_path or "sysctl"
+
+    @property
+    def ethtool_binary(self) -> str:
+        return self.capability.ethtool_path or "ethtool"
+
+    @property
+    def tool_paths(self) -> dict[str, str]:
+        """Return the exact executables used to build topology commands."""
+
+        return {
+            "ip": self.ip_binary,
+            "tc": self.tc_binary,
+            "ping": self.ping_binary,
+            "sysctl": self.sysctl_binary,
+            "ethtool": self.ethtool_binary,
+        }
+
+    def _bind_inner_command(self, command: Sequence[str]) -> tuple[str, ...]:
+        if not command:
+            raise ValueError("namespace command must not be empty")
+        executable = self.tool_paths.get(command[0], command[0])
+        return (executable, *command[1:])
+
+    def _ns(self, namespace: str, *command: str) -> tuple[str, ...]:
+        return (
+            self.ip_binary,
+            "netns",
+            "exec",
+            namespace,
+            *self._bind_inner_command(command),
+        )
 
     @staticmethod
     def _run(command: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -263,15 +340,15 @@ class LinuxNetemTopology:
 
     def setup_commands(self) -> tuple[tuple[str, ...], ...]:
         return (
-            ("ip", "netns", "add", self.client),
-            ("ip", "netns", "add", self.router),
-            ("ip", "netns", "add", self.server),
-            ("ip", "link", "add", f"{self.prefix}c0", "type", "veth", "peer", "name", f"{self.prefix}rc"),
-            ("ip", "link", "add", f"{self.prefix}s0", "type", "veth", "peer", "name", f"{self.prefix}rs"),
-            ("ip", "link", "set", f"{self.prefix}c0", "netns", self.client),
-            ("ip", "link", "set", f"{self.prefix}rc", "netns", self.router),
-            ("ip", "link", "set", f"{self.prefix}s0", "netns", self.server),
-            ("ip", "link", "set", f"{self.prefix}rs", "netns", self.router),
+            (self.ip_binary, "netns", "add", self.client),
+            (self.ip_binary, "netns", "add", self.router),
+            (self.ip_binary, "netns", "add", self.server),
+            (self.ip_binary, "link", "add", f"{self.prefix}c0", "type", "veth", "peer", "name", f"{self.prefix}rc"),
+            (self.ip_binary, "link", "add", f"{self.prefix}s0", "type", "veth", "peer", "name", f"{self.prefix}rs"),
+            (self.ip_binary, "link", "set", f"{self.prefix}c0", "netns", self.client),
+            (self.ip_binary, "link", "set", f"{self.prefix}rc", "netns", self.router),
+            (self.ip_binary, "link", "set", f"{self.prefix}s0", "netns", self.server),
+            (self.ip_binary, "link", "set", f"{self.prefix}rs", "netns", self.router),
             self._ns(self.client, "ip", "link", "set", "lo", "up"),
             self._ns(self.router, "ip", "link", "set", "lo", "up"),
             self._ns(self.server, "ip", "link", "set", "lo", "up"),
@@ -536,7 +613,10 @@ class LinuxNetemTopology:
         return tuple(commands)
 
     def cleanup_commands(self) -> tuple[tuple[str, ...], ...]:
-        return tuple(("ip", "netns", "del", namespace) for namespace in (self.client, self.router, self.server))
+        return tuple(
+            (self.ip_binary, "netns", "del", namespace)
+            for namespace in (self.client, self.router, self.server)
+        )
 
     def execute(
         self,
@@ -597,7 +677,7 @@ class LinuxNetemTopology:
             raise RuntimeError("netem topology is not active")
         ping = self.execute(
             self.client,
-            ("ping", "-c", "10", "-i", "0.1", self.server_ip),
+            (self.ping_binary, "-c", "10", "-i", "0.1", self.server_ip),
             check=False,
             timeout=30,
         )
@@ -677,6 +757,15 @@ class LinuxNetemTopology:
             return self
         if not self.capability.supported:
             raise RuntimeError(f"netem is unavailable: {self.capability.reason}")
+        _require_absolute_tools(
+            {
+                "ip": self.capability.ip_path,
+                "tc": self.capability.tc_path,
+                "ping": self.capability.ping_path,
+                "sysctl": self.capability.sysctl_path,
+                "ethtool": self.capability.ethtool_path,
+            }
+        )
         self._offload_evidence = {}
         self._seed_capability_evidence = {}
         self._last_condition_evidence = None
@@ -684,9 +773,15 @@ class LinuxNetemTopology:
         try:
             for command in self.setup_commands():
                 self._run(command)
-                if len(command) >= 4 and command[:3] == ("ip", "netns", "add"):
+                if len(command) >= 4 and command[0] == self.ip_binary and command[1:3] == (
+                    "netns",
+                    "add",
+                ):
                     self._owned_names.append(command[3])
-                if len(command) >= 9 and command[:3] == ("ip", "link", "add"):
+                if len(command) >= 9 and command[0] == self.ip_binary and command[1:3] == (
+                    "link",
+                    "add",
+                ):
                     self._owned_links.extend((command[3], command[8]))
             self._disable_and_verify_offloads()
             self._probe_netem_seed_support()
@@ -698,10 +793,20 @@ class LinuxNetemTopology:
 
     def cleanup(self) -> None:
         if not self._owned_names and not self._owned_links:
+            if not self._cleanup_evidence:
+                self._cleanup_evidence = {
+                    "attempts": [],
+                    "owned_namespaces": [],
+                    "owned_veths": [],
+                    "remaining_owned_namespaces": [],
+                    "remaining_root_veths": [],
+                    "verified": True,
+                }
+            self._created = False
             return
         attempts: list[dict[str, object]] = []
         for interface in reversed(self._owned_links):
-            result = self._run(("ip", "link", "del", interface), check=False)
+            result = self._run((self.ip_binary, "link", "del", interface), check=False)
             attempts.append({
                 "kind": "root_veth",
                 "name": interface,
@@ -709,14 +814,14 @@ class LinuxNetemTopology:
                 "stderr": result.stderr,
             })
         for namespace in reversed(self._owned_names):
-            result = self._run(("ip", "netns", "del", namespace), check=False)
+            result = self._run((self.ip_binary, "netns", "del", namespace), check=False)
             attempts.append({
                 "kind": "namespace",
                 "name": namespace,
                 "returncode": result.returncode,
                 "stderr": result.stderr,
             })
-        namespace_probe = self._run(("ip", "netns", "list"), check=False)
+        namespace_probe = self._run((self.ip_binary, "netns", "list"), check=False)
         remaining_namespaces = {
             line.split()[0]
             for line in namespace_probe.stdout.splitlines()
@@ -724,7 +829,9 @@ class LinuxNetemTopology:
         }
         root_link_probe: dict[str, bool] = {}
         for interface in self._owned_links:
-            result = self._run(("ip", "link", "show", "dev", interface), check=False)
+            result = self._run(
+                (self.ip_binary, "link", "show", "dev", interface), check=False
+            )
             root_link_probe[interface] = result.returncode == 0
         self._cleanup_evidence = {
             "attempts": attempts,

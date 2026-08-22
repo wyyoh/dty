@@ -33,19 +33,13 @@ git diff --check
 test -z "$(git status --porcelain)"
 ```
 
-Before generating any local model or experiment output, keep the generated
-artifact root outside the repository or exclude it in this clone.  This is
-required because every applied run fails closed on untracked files:
-
-```bash
-grep -qxF '/artifacts/' .git/info/exclude || printf '/artifacts/\n' >> .git/info/exclude
-git check-ignore -q artifacts/new-formal-evidence
-test -z "$(git status --porcelain)"
-```
-
-The clone-local rule leaves the repository `.gitignore` unchanged.  Publish
-finalized evidence explicitly after the run; do not expose an active output
-root to Git status while measurements are in progress.
+Keep applied matrix output outside the repository when the matrix runner's
+global clean-tree guard is active. Do not add a broad `/artifacts/` ignore rule
+solely for seven-profile capability validation. That validator requires a
+globally clean tree before it creates the fresh output root, then permits only
+untracked paths inside that exact root while it is running. Any tracked change,
+or any untracked path outside the exact validation root, fails both publication
+and live verification.
 
 Freeze BC, PPO and an active registry-selected OfflineQ candidate before planning. The runner hashes model directories, state schema/statistics, action schema, config bytes and commit into stable task identities. Absolute model paths are retained as provenance but are excluded from task identity, so moving the same frozen bundle into WSL2 does not renumber tasks.
 
@@ -76,14 +70,54 @@ each profile. It never creates a performance CSV and labels its output
 export SACF_TC_BINARY=/root/research/toolchains/iproute2-6.18.0/tc/tc
 sudo --preserve-env=PATH,SACF_TC_BINARY .venv-wsl/bin/python \
   scripts/validate_wsl2_netem_profiles.py \
+  --profiles-config sacf_rl/configs/network_profiles.yaml \
   --output artifacts/netem_validation/run-001 \
+  --profiles stable_good stable_weak bandwidth_drop rtt_spike burst_loss recovery mixed_mobile \
+  --seed 20260729 \
+  --probe-count 20 \
   --hold-full-duration
 ```
 
 Each profile directory contains `requested_profile.yaml`, per-segment JSON,
 `qdisc_before.txt`, `qdisc_during.txt`, `qdisc_after.txt`, `probe.jsonl`,
-`cleanup.txt`, and a content manifest. All seven entries in the root
-`summary.json` must be `PASS` before protocol smoke tests begin.
+`cleanup.txt`, and a content manifest. The root `manifest.json` is the formal
+entry point. It binds the clean Git HEAD, exact and normalized application
+argv, OS process argv and Python environment, the config bytes and resolved
+18-segment plan, validator source set, pinned network-tool binaries, child raw
+and canonical manifest hashes, and the exact symlink-free artifact closure.
+The producer rechecks the live bindings before publication and immediately
+self-verifies the atomically created root manifest.
+
+The repository may therefore contain the fresh, untracked validation root
+without an `.git/info/exclude` change. The allowance is scoped to that one
+resolved output subtree; a similarly prefixed sibling is not allowed.
+
+Formal eligibility is derived, not asserted: it requires the seven profiles
+in the documented order, seed `20260729`, probe count `20`, all 18 segments
+held for their complete configured duration after successful qdisc apply, all
+children `PASS`, and derived cleanup success. A diagnostic subset may still
+produce a complete verifiable envelope, but `formal_gate_eligible` remains
+false. Verify a finished root against the expected commit before using it:
+
+```python
+from scripts.validate_wsl2_netem_profiles import verify_profile_validation_root
+
+verify_profile_validation_root(
+    "artifacts/netem_validation/run-001",
+    expected_commit="<40-character-commit>",
+    require_formal_eligible=True,
+    verify_live_bindings=True,
+)
+```
+
+`qdisc_before.txt` is a structured pre-apply diagnostic and is not evidence
+that a planned condition was held. The per-segment JSON plus the exactly
+derived `qdisc_during.txt` carry that claim. `qdisc_after.txt` and
+`cleanup.txt` are structured post-cleanup probes whose command return codes
+and owned-resource inventories must independently verify; the reusable
+verifier also performs a live namespace/root-link absence check. All seven
+entries in `summary.json` must be `PASS`, but that alone is not a substitute
+for verifying the root manifest.
 
 ## Applied stages and recovery
 
