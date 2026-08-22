@@ -52,12 +52,14 @@ REQUIRED_PROFILES = (
 )
 REQUIRED_SEGMENT_COUNT = 18
 ROOT_MANIFEST_NAME = "manifest.json"
-ROOT_MANIFEST_SCHEMA_VERSION = 2
+ROOT_MANIFEST_SCHEMA_VERSION = 3
 RESOLVED_PLAN_HASH_DOMAIN = "sacf-wsl2-netem-profile-plan-v1"
 SOURCE_SET_HASH_DOMAIN = "sacf-wsl2-netem-validator-source-set-v1"
 SEED_CAPABILITY_HASH_DOMAIN = "sacf-wsl2-netem-seed-capability-v1"
 ROOT_MANIFEST_HASH_DOMAIN = "sacf-wsl2-netem-profile-validation-root-v1"
 NETWORK_TOOLCHAIN_HASH_DOMAIN = "sacf-wsl2-netem-network-toolchain-v1"
+GIT_IGNORE_POLICY_SCHEMA_VERSION = 1
+GIT_IGNORE_PROBE_NAME = ".sacf-profile-validation-ignore-probe"
 SOURCE_RELATIVE_PATHS = (
     "scripts/validate_wsl2_netem_profiles.py",
     "sacf_rl/experiments/netem.py",
@@ -553,7 +555,9 @@ def _toolchain_paths(binding: Mapping[str, object]) -> dict[str, str]:
     return result
 
 
-def _capture_preflight(project_root: Path, profiles_config: Path) -> dict[str, object]:
+def _capture_preflight(
+    project_root: Path, profiles_config: Path, *, output_root: Path
+) -> dict[str, object]:
     root = project_root.resolve()
     repository = git_state(root)
     if repository.get("dirty") is not False:
@@ -564,11 +568,18 @@ def _capture_preflight(project_root: Path, profiles_config: Path) -> dict[str, o
     commit = repository.get("commit")
     if not isinstance(commit, str) or _GIT_COMMIT.fullmatch(commit) is None:
         raise RuntimeError("Git HEAD is not a full lowercase commit object ID")
+    ignore_policy = _git_ignore_policy(root)
+    _assert_no_untracked_files_hidden_by_mutable_ignores(root, ignore_policy)
+    _assert_output_paths_unignored(root, output_root)
+    _assert_no_untracked_files_hidden_by_mutable_ignores(root, ignore_policy)
+    if _git_ignore_policy(root) != ignore_policy:
+        raise RuntimeError("Git ignore policy changed during profile-validation preflight")
     capability = detect_netem_capability()
     tc = _tc_binding(capability=capability)
     return {
         "project_root": root.as_posix(),
         "git_state": repository,
+        "git_ignore_policy": ignore_policy,
         "source_set": _source_set(root),
         "profiles_config": _config_binding(profiles_config, project_root=root),
         "tc": tc,
@@ -577,7 +588,15 @@ def _capture_preflight(project_root: Path, profiles_config: Path) -> dict[str, o
 
 
 def _git_output(project_root: Path, *arguments: str) -> bytes:
-    result = subprocess.run(
+    result = _git_result(project_root, *arguments)
+    if result.returncode != 0:
+        diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Git provenance command failed: {diagnostic}")
+    return result.stdout
+
+
+def _git_result(project_root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(
         ["git", "-C", str(project_root), *arguments],
         check=False,
         capture_output=True,
@@ -585,15 +604,286 @@ def _git_output(project_root: Path, *arguments: str) -> bytes:
         timeout=30,
         shell=False,
     )
-    if result.returncode != 0:
+
+
+def _output_relative_path(project_root: Path, output_root: Path) -> PurePosixPath:
+    root = project_root.resolve()
+    output = output_root.resolve()
+    try:
+        relative = PurePosixPath(output.relative_to(root).as_posix())
+    except ValueError as exc:
+        raise RuntimeError("profile output must remain contained by the project root") from exc
+    if not relative.parts:
+        raise RuntimeError("profile output must not be the project root")
+    return relative
+
+
+def _optional_file_binding(path: Path, *, label: str) -> dict[str, object]:
+    lexical = Path(os.path.abspath(path))
+    current = Path(lexical.anchor)
+    for part in lexical.parts[1:]:
+        current /= part
+        try:
+            component = current.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise RuntimeError(f"cannot inspect {label} path component: {current}") from exc
+        if stat.S_ISLNK(component.st_mode):
+            raise RuntimeError(f"{label} path contains a symlink: {current}")
+    try:
+        metadata = lexical.lstat()
+    except FileNotFoundError:
+        return {
+            "absolute_path": lexical.as_posix(),
+            "exists": False,
+            "bytes": None,
+            "sha256": None,
+        }
+    except OSError as exc:
+        raise RuntimeError(f"cannot inspect {label}: {lexical}") from exc
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise RuntimeError(f"{label} must be a regular non-symlink file: {lexical}")
+    return {
+        "absolute_path": lexical.as_posix(),
+        "exists": True,
+        **_file_record(lexical, label=label),
+    }
+
+
+def _decode_git_path(data: bytes, *, label: str) -> Path:
+    try:
+        value = data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(f"{label} is not UTF-8") from exc
+    if not value or "\0" in value:
+        raise RuntimeError(f"{label} is malformed")
+    path = Path(value)
+    if not path.is_absolute():
+        raise RuntimeError(f"{label} is not absolute: {value!r}")
+    return path
+
+
+def _git_ignore_policy(project_root: Path) -> dict[str, object]:
+    repository_exclude = _decode_git_path(
+        _git_output(
+            project_root,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ),
+        label="repository info/exclude path",
+    )
+    configured = _git_result(
+        project_root,
+        "config",
+        "--path",
+        "--show-origin",
+        "--show-scope",
+        "-z",
+        "--get",
+        "core.excludesFile",
+    )
+    if configured.returncode == 0:
+        try:
+            fields = configured.stdout.decode("utf-8").split("\0")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError("effective core.excludesFile provenance is not UTF-8") from exc
+        if fields[-1:] == [""]:
+            fields.pop()
+        if len(fields) != 3 or not all(fields):
+            raise RuntimeError("effective core.excludesFile provenance is malformed")
+        scope, origin, raw_path = fields
+        global_binding = {
+            "selection": "core.excludesFile",
+            "scope": scope,
+            "origin": origin,
+            **_optional_file_binding(
+                _decode_git_path(raw_path.encode("utf-8"), label="core.excludesFile path"),
+                label="effective core.excludesFile",
+            ),
+        }
+    elif configured.returncode == 1:
+        xdg_raw = os.environ.get("XDG_CONFIG_HOME")
+        if xdg_raw:
+            xdg = Path(xdg_raw)
+            if not xdg.is_absolute():
+                raise RuntimeError("XDG_CONFIG_HOME must be absolute for formal Git provenance")
+        else:
+            xdg = Path.home() / ".config"
+        global_binding = {
+            "selection": "xdg_default",
+            "scope": None,
+            "origin": None,
+            **_optional_file_binding(
+                xdg / "git" / "ignore",
+                label="default global Git excludes file",
+            ),
+        }
+    else:
+        diagnostic = configured.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"cannot resolve effective core.excludesFile: {diagnostic}")
+    return {
+        "schema_version": GIT_IGNORE_POLICY_SCHEMA_VERSION,
+        "repository_info_exclude": _optional_file_binding(
+            repository_exclude,
+            label="repository info/exclude",
+        ),
+        "effective_global_excludes": global_binding,
+    }
+
+
+def _assert_git_ignore_policy_unchanged(
+    recorded: Mapping[str, object], *, project_root: Path
+) -> None:
+    if _git_ignore_policy(project_root) != recorded:
+        raise RuntimeError("Git ignore policy changed during profile validation")
+
+
+def _assert_no_untracked_files_hidden_by_mutable_ignores(
+    project_root: Path, policy: Mapping[str, object]
+) -> None:
+    _require_exact_keys(
+        policy,
+        {
+            "schema_version",
+            "repository_info_exclude",
+            "effective_global_excludes",
+        },
+        label="Git ignore policy",
+    )
+    if policy.get("schema_version") != GIT_IGNORE_POLICY_SCHEMA_VERSION:
+        raise RuntimeError("Git ignore policy schema version is invalid")
+    sources = (
+        ("repository info/exclude", policy.get("repository_info_exclude")),
+        ("effective global excludes", policy.get("effective_global_excludes")),
+    )
+    offenders: dict[str, list[str]] = {}
+    for label, binding in sources:
+        if not isinstance(binding, dict):
+            raise RuntimeError(f"{label} binding is malformed")
+        absolute_path = binding.get("absolute_path")
+        exists = binding.get("exists")
+        if not isinstance(absolute_path, str) or not Path(absolute_path).is_absolute():
+            raise RuntimeError(f"{label} binding path is malformed")
+        if not isinstance(exists, bool):
+            raise RuntimeError(f"{label} binding existence flag is malformed")
+        if not exists:
+            continue
+        result = _git_result(
+            project_root,
+            "ls-files",
+            "--others",
+            "--ignored",
+            f"--exclude-from={absolute_path}",
+            "-z",
+        )
+        if result.returncode != 0:
+            diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"cannot inventory paths hidden by {label}: {diagnostic}")
+        hidden: list[str] = []
+        for raw in result.stdout.split(b"\0"):
+            if not raw:
+                continue
+            value = raw.decode("utf-8", errors="surrogateescape")
+            if "\\" in value:
+                raise RuntimeError(f"{label} produced a malformed Git path: {value!r}")
+            relative = PurePosixPath(value)
+            if relative.is_absolute() or any(
+                part in {"", ".", ".."} for part in relative.parts
+            ):
+                raise RuntimeError(f"{label} produced a malformed Git path: {value!r}")
+            hidden.append(relative.as_posix())
+        if hidden:
+            offenders[label] = sorted(set(hidden))
+    if offenders:
+        raise RuntimeError(
+            "untracked files are hidden by mutable Git ignore policy: "
+            + repr(offenders)
+        )
+
+
+def _assert_output_paths_unignored(
+    project_root: Path,
+    output_root: Path,
+    *,
+    relative_paths: Iterable[str] = (),
+) -> None:
+    output_relative = _output_relative_path(project_root, output_root)
+    candidates = {
+        output_relative.as_posix(),
+        (output_relative / GIT_IGNORE_PROBE_NAME).as_posix(),
+    }
+    for raw in relative_paths:
+        relative = _safe_relative_path(raw)
+        candidates.add((output_relative / relative).as_posix())
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(project_root),
+            "check-ignore",
+            "-v",
+            "-z",
+            "--no-index",
+            "--stdin",
+        ],
+        input=b"\0".join(value.encode("utf-8") for value in sorted(candidates)) + b"\0",
+        check=False,
+        capture_output=True,
+        text=False,
+        timeout=30,
+        shell=False,
+    )
+    if result.returncode == 0:
+        diagnostic = result.stdout.decode("utf-8", errors="replace").replace("\0", " | ")
+        raise RuntimeError(
+            "profile output or a required artifact path is ignored by Git: "
+            + diagnostic.strip(" |")
+        )
+    if result.returncode != 1:
         diagnostic = result.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"Git provenance command failed: {diagnostic}")
-    return result.stdout
+        raise RuntimeError(f"Git check-ignore provenance command failed: {diagnostic}")
+
+
+def _expected_output_relative_paths(plan: Mapping[str, object]) -> tuple[str, ...]:
+    documents = plan.get("profiles")
+    if not isinstance(documents, list):
+        raise RuntimeError("resolved plan profiles are malformed for Git ignore preflight")
+    paths = {ROOT_MANIFEST_NAME, "summary.json"}
+    for document in documents:
+        if not isinstance(document, dict) or not isinstance(document.get("profile"), str):
+            raise RuntimeError("resolved profile is malformed for Git ignore preflight")
+        profile = str(document["profile"])
+        _safe_relative_path(profile)
+        paths.add(profile)
+        segments = document.get("segments")
+        if not isinstance(segments, list):
+            raise RuntimeError("resolved segments are malformed for Git ignore preflight")
+        paths.update(
+            {
+                f"{profile}/{ROOT_MANIFEST_NAME}",
+                f"{profile}/requested_profile.yaml",
+                f"{profile}/qdisc_before.txt",
+                f"{profile}/qdisc_during.txt",
+                f"{profile}/qdisc_after.txt",
+                f"{profile}/probe.jsonl",
+                f"{profile}/cleanup.txt",
+                *(f"{profile}/segment-{index:02d}.json" for index in range(len(segments))),
+            }
+        )
+    return tuple(sorted(paths))
 
 
 def _assert_git_unchanged_except_output(
-    recorded: Mapping[str, object], *, project_root: Path, output_root: Path
+    recorded: Mapping[str, object],
+    *,
+    project_root: Path,
+    output_root: Path,
+    ignore_policy: Mapping[str, object],
 ) -> None:
+    _assert_no_untracked_files_hidden_by_mutable_ignores(project_root, ignore_policy)
     current = git_state(project_root)
     if (
         current.get("commit") != recorded.get("commit")
@@ -611,12 +901,7 @@ def _assert_git_unchanged_except_output(
         raise RuntimeError("tracked/staged/submodule Git state changed during profile validation")
     root = project_root.resolve()
     output = output_root.resolve()
-    try:
-        output_relative = PurePosixPath(output.relative_to(root).as_posix())
-    except ValueError as exc:
-        raise RuntimeError("profile output must remain contained by the project root") from exc
-    if not output_relative.parts:
-        raise RuntimeError("profile output must not be the project root")
+    output_relative = _output_relative_path(root, output)
     untracked_raw = _git_output(
         project_root,
         "ls-files",
@@ -624,6 +909,7 @@ def _assert_git_unchanged_except_output(
         "--exclude-standard",
         "-z",
     )
+    untracked: set[PurePosixPath] = set()
     offenders: list[str] = []
     for raw in untracked_raw.split(b"\0"):
         if not raw:
@@ -636,6 +922,7 @@ def _assert_git_unchanged_except_output(
         if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
             offenders.append(value)
             continue
+        untracked.add(relative)
         if relative.parts[: len(output_relative.parts)] != output_relative.parts:
             offenders.append(value)
     if offenders:
@@ -643,6 +930,19 @@ def _assert_git_unchanged_except_output(
             "untracked files outside the current profile output appeared: "
             + repr(sorted(offenders))
         )
+    output_files, _, _ = _snapshot_tree_details(output)
+    expected_untracked = {
+        output_relative / _safe_relative_path(relative)
+        for relative in output_files
+    }
+    if untracked != expected_untracked:
+        missing = sorted(path.as_posix() for path in expected_untracked - untracked)
+        extra = sorted(path.as_posix() for path in untracked - expected_untracked)
+        raise RuntimeError(
+            "profile output closure is not fully visible in standard Git untracked inventory: "
+            f"missing={missing}, extra={extra}"
+        )
+    _assert_no_untracked_files_hidden_by_mutable_ignores(project_root, ignore_policy)
 
 
 def _assert_preflight_unchanged(
@@ -653,10 +953,18 @@ def _assert_preflight_unchanged(
         raise RuntimeError("preflight project root is malformed")
     project_root = Path(project_root_raw)
     recorded_git = preflight.get("git_state")
-    if not isinstance(recorded_git, dict):
-        raise RuntimeError("preflight Git state is malformed")
+    recorded_ignore_policy = preflight.get("git_ignore_policy")
+    if not isinstance(recorded_git, dict) or not isinstance(recorded_ignore_policy, dict):
+        raise RuntimeError("preflight Git/ignore state is malformed")
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy, project_root=project_root
+    )
+    _assert_output_paths_unignored(project_root, output_root)
     _assert_git_unchanged_except_output(
-        recorded_git, project_root=project_root, output_root=output_root
+        recorded_git,
+        project_root=project_root,
+        output_root=output_root,
+        ignore_policy=recorded_ignore_policy,
     )
     if _source_set(project_root) != preflight.get("source_set"):
         raise RuntimeError("validator source set changed during profile validation")
@@ -673,6 +981,9 @@ def _assert_preflight_unchanged(
         current_tc, capability=capability
     ) != preflight.get("network_toolchain"):
         raise RuntimeError("pinned network toolchain changed during profile validation")
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy, project_root=project_root
+    )
 
 
 def _validate_seed_capability(
@@ -1308,6 +1619,7 @@ def _write_root_manifest(
         "project_root": preflight["project_root"],
         "output_root": output.resolve().as_posix(),
         "git_state": preflight["git_state"],
+        "git_ignore_policy": preflight["git_ignore_policy"],
         "invocation": dict(invocation),
         "profiles_config": preflight["profiles_config"],
         "resolved_plan_hash_domain": RESOLVED_PLAN_HASH_DOMAIN,
@@ -2314,13 +2626,23 @@ def _live_bindings(
         raise RuntimeError("manifest project root is malformed")
     project_root = Path(project_raw)
     recorded_git = manifest.get("git_state")
+    recorded_ignore_policy = manifest.get("git_ignore_policy")
     output_raw = manifest.get("output_root")
-    if not isinstance(recorded_git, dict) or not isinstance(output_raw, str):
+    if (
+        not isinstance(recorded_git, dict)
+        or not isinstance(recorded_ignore_policy, dict)
+        or not isinstance(output_raw, str)
+    ):
         raise RuntimeError("manifest Git/output provenance is malformed")
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy, project_root=project_root
+    )
+    _assert_output_paths_unignored(project_root, Path(output_raw))
     _assert_git_unchanged_except_output(
         recorded_git,
         project_root=project_root,
         output_root=Path(output_raw),
+        ignore_policy=recorded_ignore_policy,
     )
     commit = recorded_git.get("commit")
     if expected_commit is not None and commit != expected_commit:
@@ -2341,6 +2663,9 @@ def _live_bindings(
         current_tc, capability=capability
     ) != manifest.get("network_toolchain"):
         raise RuntimeError("live network toolchain differs from profile manifest")
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy, project_root=project_root
+    )
 
 
 def _verify_live_cleanup(
@@ -2495,6 +2820,64 @@ def _validate_static_provenance(manifest: Mapping[str, object]) -> None:
         or _GIT_COMMIT.fullmatch(str(repository["commit"])) is None
     ):
         raise RuntimeError("recorded clean Git HEAD provenance is malformed")
+    ignore_policy = manifest.get("git_ignore_policy")
+    if not isinstance(ignore_policy, dict):
+        raise RuntimeError("Git ignore-policy provenance is malformed")
+    _require_exact_keys(
+        ignore_policy,
+        {"schema_version", "repository_info_exclude", "effective_global_excludes"},
+        label="Git ignore policy",
+    )
+    if ignore_policy.get("schema_version") != GIT_IGNORE_POLICY_SCHEMA_VERSION:
+        raise RuntimeError("Git ignore-policy schema version is unsupported")
+
+    def validate_ignore_file(
+        value: object, *, label: str, global_binding: bool
+    ) -> None:
+        if not isinstance(value, dict):
+            raise RuntimeError(f"{label} binding is malformed")
+        expected = {"absolute_path", "exists", "bytes", "sha256"}
+        if global_binding:
+            expected.update({"selection", "scope", "origin"})
+        _require_exact_keys(value, expected, label=label)
+        absolute = value.get("absolute_path")
+        if (
+            not isinstance(absolute, str)
+            or "\\" in absolute
+            or not PurePosixPath(absolute).is_absolute()
+            or value.get("exists") not in {True, False}
+        ):
+            raise RuntimeError(f"{label} path/existence provenance is malformed")
+        if value.get("exists") is True:
+            _validate_record_shape(
+                {"bytes": value.get("bytes"), "sha256": value.get("sha256")},
+                label=label,
+            )
+        elif value.get("bytes") is not None or value.get("sha256") is not None:
+            raise RuntimeError(f"missing {label} must have null byte/hash provenance")
+        if global_binding:
+            selection = value.get("selection")
+            if selection == "xdg_default":
+                if value.get("scope") is not None or value.get("origin") is not None:
+                    raise RuntimeError("default global Git excludes source is inconsistent")
+            elif selection == "core.excludesFile":
+                if not isinstance(value.get("scope"), str) or not isinstance(
+                    value.get("origin"), str
+                ):
+                    raise RuntimeError("configured global Git excludes source is malformed")
+            else:
+                raise RuntimeError("effective global Git excludes selection is invalid")
+
+    validate_ignore_file(
+        ignore_policy.get("repository_info_exclude"),
+        label="repository info/exclude",
+        global_binding=False,
+    )
+    validate_ignore_file(
+        ignore_policy.get("effective_global_excludes"),
+        label="effective global Git excludes",
+        global_binding=True,
+    )
     source_set = manifest.get("source_set")
     if not isinstance(source_set, dict) or source_set.get("hash_domain") != SOURCE_SET_HASH_DOMAIN:
         raise RuntimeError("validator source-set provenance is malformed")
@@ -2649,6 +3032,7 @@ def verify_profile_validation_root(
             "project_root",
             "output_root",
             "git_state",
+            "git_ignore_policy",
             "invocation",
             "profiles_config",
             "resolved_plan_hash_domain",
@@ -2875,7 +3259,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.output.exists():
         raise FileExistsError(args.output)
     selected = _parse_profiles(args.profiles)
-    preflight = _capture_preflight(project_root, args.profiles_config)
+    preflight = _capture_preflight(
+        project_root,
+        args.profiles_config,
+        output_root=args.output,
+    )
     profiles = load_network_profiles(args.profiles_config)
     if _config_binding(args.profiles_config, project_root=project_root) != preflight["profiles_config"]:
         raise RuntimeError("profiles config changed while its resolved plan was loaded")
@@ -2883,6 +3271,30 @@ def main(argv: Sequence[str] | None = None) -> int:
     if missing:
         parser.error(f"unknown profiles: {sorted(missing)}")
     plan = _resolved_profile_plan(profiles, selected)
+    recorded_ignore_policy = preflight.get("git_ignore_policy")
+    if not isinstance(recorded_ignore_policy, dict):
+        raise RuntimeError("preflight Git ignore-policy binding is malformed")
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy,
+        project_root=project_root,
+    )
+    _assert_no_untracked_files_hidden_by_mutable_ignores(
+        project_root,
+        recorded_ignore_policy,
+    )
+    _assert_output_paths_unignored(
+        project_root,
+        args.output,
+        relative_paths=_expected_output_relative_paths(plan),
+    )
+    _assert_no_untracked_files_hidden_by_mutable_ignores(
+        project_root,
+        recorded_ignore_policy,
+    )
+    _assert_git_ignore_policy_unchanged(
+        recorded_ignore_policy,
+        project_root=project_root,
+    )
     invocation = _invocation_record(
         args,
         selected,

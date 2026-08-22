@@ -66,6 +66,27 @@ def _network_toolchain(tc: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _ignore_policy() -> dict[str, object]:
+    return {
+        "schema_version": validator.GIT_IGNORE_POLICY_SCHEMA_VERSION,
+        "repository_info_exclude": {
+            "absolute_path": f"{PROJECT_ROOT}/.git/info/exclude",
+            "exists": True,
+            "bytes": 17,
+            "sha256": "e" * 64,
+        },
+        "effective_global_excludes": {
+            "selection": "xdg_default",
+            "scope": None,
+            "origin": None,
+            "absolute_path": "/home/test/.config/git/ignore",
+            "exists": False,
+            "bytes": None,
+            "sha256": None,
+        },
+    }
+
+
 def _invocation(profiles: list[str] | None = None) -> dict[str, object]:
     profiles = list(validator.REQUIRED_PROFILES) if profiles is None else list(profiles)
     exact = [
@@ -658,6 +679,7 @@ def _write_root_fixture(root: Path) -> dict[str, object]:
             "dirty": False,
             "porcelain": [],
         },
+        "git_ignore_policy": _ignore_policy(),
         "invocation": invocation,
         "profiles_config": {
             "path": "sacf_rl/configs/network_profiles.yaml",
@@ -1160,6 +1182,7 @@ def test_scoped_git_allows_untracked_files_only_inside_exact_output(
         recorded,
         project_root=root,
         output_root=output,
+        ignore_policy=validator._git_ignore_policy(root),
     )
 
 
@@ -1187,6 +1210,7 @@ def test_scoped_git_rejects_untracked_prefix_sibling_parent_and_other(
             recorded,
             project_root=root,
             output_root=output,
+            ignore_policy=validator._git_ignore_policy(root),
         )
 
 
@@ -1202,6 +1226,7 @@ def test_scoped_git_rejects_tracked_change_even_with_valid_output(tmp_path: Path
             recorded,
             project_root=root,
             output_root=output,
+            ignore_policy=validator._git_ignore_policy(root),
         )
 
 
@@ -1217,7 +1242,299 @@ def test_scoped_git_handles_leading_dash_output_without_option_confusion(
         recorded,
         project_root=root,
         output_root=output,
+        ignore_policy=validator._git_ignore_policy(root),
     )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    (
+        "/artifacts/",
+        "/artifacts/formal/",
+    ),
+)
+def test_output_ignore_rule_is_rejected_before_directory_creation(
+    tmp_path: Path, pattern: str
+) -> None:
+    root, _ = _git_repo(tmp_path)
+    exclude = Path(
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    )
+    exclude.write_text(exclude.read_text(encoding="utf-8") + pattern + "\n", encoding="utf-8")
+    output = root / "artifacts" / "formal"
+    assert not output.exists()
+    with pytest.raises(RuntimeError, match="ignored by Git"):
+        validator._assert_output_paths_unignored(
+            root,
+            output,
+            relative_paths=("manifest.json", "stable_good/segment-00.json"),
+        )
+    assert not output.exists()
+
+
+def test_tracked_child_file_ignore_rule_is_rejected_pre_mkdir(tmp_path: Path) -> None:
+    root, _ = _git_repo(tmp_path)
+    (root / ".gitignore").write_text("*.json\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(root), "add", "--", ".gitignore"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-q", "-m", "tracked ignore"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    output = root / "artifacts" / "formal"
+    with pytest.raises(RuntimeError, match="required artifact path is ignored"):
+        validator._assert_output_paths_unignored(
+            root,
+            output,
+            relative_paths=("summary.json", "stable_good/manifest.json"),
+        )
+
+
+@pytest.mark.parametrize("binding", ("repository", "global"))
+def test_ignore_policy_mutation_is_rejected(
+    tmp_path: Path, binding: str
+) -> None:
+    root, _ = _git_repo(tmp_path)
+    if binding == "global":
+        global_ignore = tmp_path / "global excludes"
+        global_ignore.write_text("*.scratch\n", encoding="utf-8")
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "config",
+                "core.excludesFile",
+                str(global_ignore),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        target = global_ignore
+    else:
+        target = Path(
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "info/exclude",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout.strip()
+        )
+    recorded = validator._git_ignore_policy(root)
+    target.write_text(target.read_text(encoding="utf-8") + "*.mutated\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="ignore policy changed"):
+        validator._assert_git_ignore_policy_unchanged(recorded, project_root=root)
+
+
+def test_unrelated_tracked_venv_ignore_is_compatible_with_visible_output(
+    tmp_path: Path,
+) -> None:
+    root, _ = _git_repo(tmp_path)
+    (root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(root), "add", "--", ".gitignore"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    subprocess.run(
+        ["git", "-C", str(root), "commit", "-q", "-m", "ignore venv"],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    (root / ".venv").mkdir()
+    (root / ".venv" / "cache.bin").write_bytes(b"ignored baseline")
+    recorded = git_state(root)
+    policy = validator._git_ignore_policy(root)
+    output = root / "artifacts" / "formal"
+    validator._assert_output_paths_unignored(
+        root,
+        output,
+        relative_paths=("manifest.json", "stable_good/segment-00.json"),
+    )
+    output.mkdir(parents=True)
+    (output / "manifest.json").write_text("{}\n", encoding="utf-8")
+    validator._assert_git_ignore_policy_unchanged(policy, project_root=root)
+    validator._assert_git_unchanged_except_output(
+        recorded,
+        project_root=root,
+        output_root=output,
+        ignore_policy=policy,
+    )
+
+
+def test_ignored_output_file_is_missing_from_standard_untracked_closure(
+    tmp_path: Path,
+) -> None:
+    root, recorded = _git_repo(tmp_path)
+    exclude = Path(
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    )
+    exclude.write_text(exclude.read_text(encoding="utf-8") + "*.json\n", encoding="utf-8")
+    output = root / "artifacts" / "formal"
+    output.mkdir(parents=True)
+    (output / "manifest.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(
+        RuntimeError,
+        match="hidden by mutable Git ignore policy|not fully visible",
+    ):
+        validator._assert_git_unchanged_except_output(
+            recorded,
+            project_root=root,
+            output_root=output,
+            ignore_policy=validator._git_ignore_policy(root),
+        )
+
+
+@pytest.mark.parametrize("source", ("repository", "global"))
+def test_mutable_ignore_source_cannot_hide_untracked_file_outside_output(
+    tmp_path: Path, source: str
+) -> None:
+    root, _ = _git_repo(tmp_path)
+    if source == "repository":
+        ignore_file = Path(
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "info/exclude",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            ).stdout.strip()
+        )
+    else:
+        ignore_file = tmp_path / "global excludes"
+        ignore_file.write_text("", encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(root), "config", "core.excludesFile", str(ignore_file)],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    ignore_file.write_text(
+        ignore_file.read_text(encoding="utf-8") + "/artifacts/evil/\n",
+        encoding="utf-8",
+    )
+    hidden = root / "artifacts" / "evil" / "hidden.json"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text("hidden evidence\n", encoding="utf-8")
+    policy = validator._git_ignore_policy(root)
+
+    with pytest.raises(RuntimeError, match="hidden by mutable Git ignore policy"):
+        validator._assert_no_untracked_files_hidden_by_mutable_ignores(root, policy)
+
+
+def test_runtime_file_hidden_by_unchanged_repository_exclude_is_rejected(
+    tmp_path: Path,
+) -> None:
+    root, recorded = _git_repo(tmp_path)
+    exclude = Path(
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "info/exclude",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        ).stdout.strip()
+    )
+    exclude.write_text(
+        exclude.read_text(encoding="utf-8") + "/artifacts/evil/\n",
+        encoding="utf-8",
+    )
+    policy = validator._git_ignore_policy(root)
+    output = root / "artifacts" / "formal"
+    output.mkdir(parents=True)
+    (output / "manifest.json").write_text("{}\n", encoding="utf-8")
+    validator._assert_git_unchanged_except_output(
+        recorded,
+        project_root=root,
+        output_root=output,
+        ignore_policy=policy,
+    )
+
+    hidden = root / "artifacts" / "evil" / "hidden.json"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text("appeared during validation\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="hidden by mutable Git ignore policy"):
+        validator._assert_git_unchanged_except_output(
+            recorded,
+            project_root=root,
+            output_root=output,
+            ignore_policy=policy,
+        )
+
+
+def test_legacy_root_without_ignore_policy_cannot_be_formal(tmp_path: Path) -> None:
+    manifest = _write_root_fixture(tmp_path)
+    manifest.pop("git_ignore_policy")
+    manifest["schema_version"] = 2
+    _reseal_root(tmp_path, manifest)
+    with pytest.raises(RuntimeError, match="fields differ|schema version"):
+        validator.verify_profile_validation_root(
+            tmp_path,
+            require_formal_eligible=True,
+            verify_live_bindings=False,
+        )
 
 
 def test_root_tree_inventory_detects_extra_and_deleted_files(tmp_path: Path) -> None:

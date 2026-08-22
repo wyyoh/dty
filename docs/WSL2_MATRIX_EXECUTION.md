@@ -37,9 +37,15 @@ Keep applied matrix output outside the repository when the matrix runner's
 global clean-tree guard is active. Do not add a broad `/artifacts/` ignore rule
 solely for seven-profile capability validation. That validator requires a
 globally clean tree before it creates the fresh output root, then permits only
-untracked paths inside that exact root while it is running. Any tracked change,
-or any untracked path outside the exact validation root, fails both publication
-and live verification.
+standard-visible untracked paths inside that exact root while it is running.
+Any tracked change, any standard-visible untracked path outside the exact
+validation root, or any actual untracked file hidden by repository-local or
+global mutable excludes fails both publication and live verification. The
+output directory and every planned evidence path
+must be visible to Git as standard untracked content: remove any matching
+`.git/info/exclude`, tracked `.gitignore`, or global excludes rule before the
+run. Unrelated content ignored solely by a committed rule such as `.venv/`
+remains valid.
 
 Freeze BC, PPO and an active registry-selected OfflineQ candidate before planning. The runner hashes model directories, state schema/statistics, action schema, config bytes and commit into stable task identities. Absolute model paths are retained as provenance but are excluded from task identity, so moving the same frozen bundle into WSL2 does not renumber tasks.
 
@@ -83,8 +89,13 @@ Each profile directory contains `requested_profile.yaml`, per-segment JSON,
 `cleanup.txt`, and a content manifest. The root `manifest.json` is the formal
 entry point. It binds the clean Git HEAD, exact and normalized application
 argv, OS process argv and Python environment, the config bytes and resolved
-18-segment plan, validator source set, pinned network-tool binaries, child raw
-and canonical manifest hashes, and the exact symlink-free artifact closure.
+18-segment plan, repository-local and effective global Git-excludes provenance,
+validator source set, pinned network-tool binaries, child raw and canonical
+manifest hashes, and the exact symlink-free artifact closure. The producer
+also cross-checks that the complete closure is present in Git's standard
+untracked inventory, so an ignore rule cannot hide a required file. It also
+inventories repository-local and global mutable excludes independently and
+rejects any other untracked file they hide.
 The producer rechecks the live bindings before publication and immediately
 self-verifies the atomically created root manifest.
 

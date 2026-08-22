@@ -323,8 +323,15 @@ runner enforces a global clean-tree invariant. The seven-profile validator is
 more narrowly scoped and does not require an `/artifacts/` ignore rule: its
 preflight requires a globally clean tree before the fresh output root exists,
 and its end/live checks allow only untracked files below that exact resolved
-output root. Tracked changes, untracked prefix siblings, and all other
-untracked paths fail closed. Publish selected evidence only after manifest
+output root. Tracked changes, standard-visible untracked prefix siblings and
+other standard-visible untracked paths fail closed. Any ignore rule matching
+the output directory or a planned child/root evidence path is itself a
+preflight failure; any actual untracked file hidden by repository-local or
+global mutable excludes also fails. Content ignored solely by a committed
+tracked rule such as `.venv/` remains compatible. The root manifest binds
+`.git/info/exclude` and the effective `core.excludesFile` or XDG/HOME default
+global-excludes file, and the producer/verifier recheck those bindings plus
+exact closure visibility. Publish selected evidence only after manifest
 verification.
 
 Revalidate all profiles after freezing the final evaluation commit:

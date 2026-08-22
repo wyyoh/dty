@@ -94,6 +94,27 @@ def _toolchain() -> dict[str, object]:
     }
 
 
+def _ignore_policy() -> dict[str, object]:
+    return {
+        "schema_version": validator.GIT_IGNORE_POLICY_SCHEMA_VERSION,
+        "repository_info_exclude": {
+            "absolute_path": "/project/.git/info/exclude",
+            "exists": True,
+            "bytes": 17,
+            "sha256": "e" * 64,
+        },
+        "effective_global_excludes": {
+            "selection": "xdg_default",
+            "scope": None,
+            "origin": None,
+            "absolute_path": "/home/test/.config/git/ignore",
+            "exists": False,
+            "bytes": None,
+            "sha256": None,
+        },
+    }
+
+
 def _seed_capability(prefix: str) -> dict[str, object]:
     tc = _tc()
     router = f"{prefix}r"
@@ -449,6 +470,7 @@ def _build_root(
         "project_root": FAKE_PROJECT,
         "output_root": FAKE_OUTPUT,
         "git_state": {"commit": COMMIT, "branch": "main", "dirty": False, "porcelain": []},
+        "git_ignore_policy": _ignore_policy(),
         "invocation": invocation,
         "profiles_config": {
             "path": "sacf_rl/configs/network_profiles.yaml",
@@ -627,12 +649,14 @@ def test_main_accepts_parser_defaults_in_minimal_invocation(
             "dirty": False,
             "porcelain": [],
         },
+        "git_ignore_policy": _ignore_policy(),
         "source_set": {},
         "profiles_config": config_binding,
         "tc": {},
         "network_toolchain": {},
     }
     captured: dict[str, object] = {}
+    ignore_preflight: list[tuple[str, ...]] = []
 
     def invocation_spy(
         args: object,
@@ -655,10 +679,31 @@ def test_main_accepts_parser_defaults_in_minimal_invocation(
         )
         return {"arguments": captured}
 
-    monkeypatch.setattr(validator, "_capture_preflight", lambda *_args: preflight)
+    monkeypatch.setattr(
+        validator, "_capture_preflight", lambda *_args, **_kwargs: preflight
+    )
     monkeypatch.setattr(validator, "load_network_profiles", lambda _path: profiles)
     monkeypatch.setattr(validator, "_config_binding", lambda *_args, **_kwargs: config_binding)
     monkeypatch.setattr(validator, "_invocation_record", invocation_spy)
+    def ignore_preflight_spy(
+        _project: Path,
+        checked_output: Path,
+        *,
+        relative_paths: object = (),
+    ) -> None:
+        assert checked_output == output.resolve()
+        assert not checked_output.exists()
+        ignore_preflight.append(tuple(relative_paths))
+
+    monkeypatch.setattr(validator, "_assert_output_paths_unignored", ignore_preflight_spy)
+    monkeypatch.setattr(
+        validator, "_assert_git_ignore_policy_unchanged", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        validator,
+        "_assert_no_untracked_files_hidden_by_mutable_ignores",
+        lambda *_args, **_kwargs: None,
+    )
     monkeypatch.setattr(
         validator,
         "_validate_profile",
@@ -688,6 +733,9 @@ def test_main_accepts_parser_defaults_in_minimal_invocation(
     assert captured["seed"] == 20260729
     assert captured["probe_count"] == 20
     assert captured["hold_full_duration"] is True
+    assert len(ignore_preflight) == 1
+    assert len(ignore_preflight[0]) == 58
+    assert validator.ROOT_MANIFEST_NAME in ignore_preflight[0]
 
 
 @pytest.mark.parametrize(
@@ -761,6 +809,32 @@ def test_expected_condition_commands_match_absolute_topology_argv() -> None:
         ip_path=FAKE_IP,
     )
     assert actual == expected
+
+
+def test_git_ignore_preflight_covers_exact_future_formal_tree() -> None:
+    profiles = load_network_profiles(CONFIG)
+    plan = validator._resolved_profile_plan(profiles, validator.REQUIRED_PROFILES)
+    paths = set(validator._expected_output_relative_paths(plan))
+    assert len(paths) == 76
+    assert {validator.ROOT_MANIFEST_NAME, "summary.json"}.issubset(paths)
+    for name, document in zip(
+        validator.REQUIRED_PROFILES, plan["profiles"], strict=True
+    ):
+        assert isinstance(document, dict)
+        segments = document["segments"]
+        assert isinstance(segments, list)
+        expected = {
+            name,
+            f"{name}/{validator.ROOT_MANIFEST_NAME}",
+            f"{name}/requested_profile.yaml",
+            f"{name}/qdisc_before.txt",
+            f"{name}/qdisc_during.txt",
+            f"{name}/qdisc_after.txt",
+            f"{name}/probe.jsonl",
+            f"{name}/cleanup.txt",
+            *(f"{name}/segment-{index:02d}.json" for index in range(len(segments))),
+        }
+        assert expected.issubset(paths)
 
 
 def test_wrong_expected_commit_fails(formal_root: Path) -> None:
@@ -943,7 +1017,11 @@ def test_dirty_preflight_fails_closed(tmp_path: Path, monkeypatch: pytest.Monkey
         lambda _root: {"commit": COMMIT, "branch": "main", "dirty": True, "porcelain": [" M x"]},
     )
     with pytest.raises(RuntimeError, match="clean HEAD"):
-        validator._capture_preflight(tmp_path, tmp_path / "profiles.yaml")
+        validator._capture_preflight(
+            tmp_path,
+            tmp_path / "profiles.yaml",
+            output_root=tmp_path / "artifacts" / "run",
+        )
 
 
 @pytest.mark.parametrize("changed", ["source", "config", "tc", "toolchain"])
@@ -958,12 +1036,18 @@ def test_end_preflight_detects_binding_mutation(
     preflight = {
         "project_root": tmp_path.resolve().as_posix(),
         "git_state": git,
+        "git_ignore_policy": _ignore_policy(),
         "source_set": source,
         "profiles_config": config,
         "tc": tc,
         "network_toolchain": toolchain,
     }
     monkeypatch.setattr(validator, "git_state", lambda _root: git)
+    monkeypatch.setattr(validator, "_git_ignore_policy", lambda _root: _ignore_policy())
+    monkeypatch.setattr(validator, "_assert_output_paths_unignored", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        validator, "_assert_git_unchanged_except_output", lambda *_args, **_kwargs: None
+    )
     monkeypatch.setattr(validator, "_git_output", lambda _root, *_args: b"")
     monkeypatch.setattr(validator, "detect_netem_capability", lambda: object())
     monkeypatch.setattr(
@@ -995,6 +1079,10 @@ def test_scoped_git_allows_only_untracked_files_inside_output(
 ) -> None:
     recorded = {"commit": COMMIT, "branch": "main", "dirty": False, "porcelain": []}
     monkeypatch.setattr(validator, "git_state", lambda _root: dict(recorded))
+    output = tmp_path / "artifacts" / "run"
+    (output / "sub").mkdir(parents=True)
+    (output / "a.json").write_text("{}\n", encoding="utf-8")
+    (output / "sub" / "b.txt").write_text("evidence\n", encoding="utf-8")
 
     def git_output(_root: Path, *args: str) -> bytes:
         if args[0] == "status":
@@ -1002,10 +1090,16 @@ def test_scoped_git_allows_only_untracked_files_inside_output(
         return b"artifacts/run/a.json\0artifacts/run/sub/b.txt\0"
 
     monkeypatch.setattr(validator, "_git_output", git_output)
+    monkeypatch.setattr(
+        validator,
+        "_assert_no_untracked_files_hidden_by_mutable_ignores",
+        lambda *_args, **_kwargs: None,
+    )
     validator._assert_git_unchanged_except_output(
         recorded,
         project_root=tmp_path,
-        output_root=tmp_path / "artifacts" / "run",
+        output_root=output,
+        ignore_policy=_ignore_policy(),
     )
 
 
@@ -1019,11 +1113,17 @@ def test_scoped_git_rejects_untracked_output_prefix_sibling(
         "_git_output",
         lambda _root, *args: b"" if args[0] == "status" else b"artifacts/run-evil/x\0",
     )
+    monkeypatch.setattr(
+        validator,
+        "_assert_no_untracked_files_hidden_by_mutable_ignores",
+        lambda *_args, **_kwargs: None,
+    )
     with pytest.raises(RuntimeError, match="outside"):
         validator._assert_git_unchanged_except_output(
             recorded,
             project_root=tmp_path,
             output_root=tmp_path / "artifacts" / "run",
+            ignore_policy=_ignore_policy(),
         )
 
 
@@ -1037,11 +1137,17 @@ def test_scoped_git_rejects_tracked_change_even_inside_output(
         "_git_output",
         lambda _root, *args: b" M tracked.txt\0" if args[0] == "status" else b"",
     )
+    monkeypatch.setattr(
+        validator,
+        "_assert_no_untracked_files_hidden_by_mutable_ignores",
+        lambda *_args, **_kwargs: None,
+    )
     with pytest.raises(RuntimeError, match="tracked"):
         validator._assert_git_unchanged_except_output(
             recorded,
             project_root=tmp_path,
             output_root=tmp_path / "artifacts" / "run",
+            ignore_policy=_ignore_policy(),
         )
 
 
