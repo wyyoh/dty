@@ -8,13 +8,14 @@ before emitting the gate's compact canonical ``EvaluationBundle``.
 
 from __future__ import annotations
 
+import base64
 import csv
 from dataclasses import dataclass
 import hashlib
 import ipaddress
 import json
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 from typing import Mapping, Sequence
 
@@ -27,6 +28,14 @@ from sacf_rl.experiments.matrix_plan import (
     select_plan_tasks,
     stable_task_key,
     validate_timeout_s,
+)
+from sacf_rl.experiments.matrix_artifacts import (
+    MAX_WSL_VERSION_STREAM_BYTES,
+    WSL_APPLICATION_PROVENANCE_SCHEMA_VERSION,
+    WSL_APPLICATION_PROVENANCE_SOURCE,
+    WSL_ENVIRONMENT_BINDING_DOMAIN,
+    _parse_wsl_application_version,
+    environment_binding as _environment_binding,
 )
 from sacf_rl.experiments.telemetry_adapters import PINNED_AIOQUIC_VERSION
 from sacf_rl.online.evidence import (
@@ -71,6 +80,56 @@ _SECURITY_POLICY_HASH_DOMAIN = "sacf-security-policy-v1"
 _JOINT_EVALUATION_TRANSPORTS = frozenset({"tls", "quic"})
 _JOINT_TASKS_PER_TRANSPORT = 24
 _JOINT_PAIRS_PER_TRANSPORT = 12
+_WSL_VERSION_PATTERN = re.compile(r"\d+\.\d+\.\d+(?:\.\d+)?")
+_WSL_APPLICATION_PROVENANCE_FIELDS = frozenset({
+    "schema_version",
+    "source",
+    "executable_path",
+    "executable_bytes",
+    "executable_sha256",
+    "argv",
+    "returncode",
+    "stdout_encoding",
+    "stdout_raw_base64",
+    "stderr_raw_base64",
+    "stdout_sha256",
+    "stderr_sha256",
+    "stdout_lines",
+    "stderr_lines",
+    "parsed_version",
+})
+_ENVIRONMENT_V1_FIELDS = frozenset({
+    "created_utc",
+    "platform_class",
+    "network_execution",
+    "measurement_class",
+    "is_wsl2",
+    "wsl_application_version",
+    "wsl_version_output",
+    "system",
+    "kernel_release",
+    "kernel_version",
+    "proc_version",
+    "python",
+    "python_executable",
+    "os_release",
+    "ubuntu_version",
+    "cpu",
+    "logical_cpu_count",
+    "physical_cpu_count",
+    "memory_total_bytes",
+    "memory_available_bytes",
+    "swap_total_bytes",
+    "swap_used_bytes",
+    "load_average_1_5_15",
+    "packages",
+    "environment_binding_hash",
+})
+_ENVIRONMENT_V2_FIELDS = _ENVIRONMENT_V1_FIELDS | {
+    "environment_schema_version",
+    "environment_binding_domain",
+    "wsl_application_provenance",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +164,7 @@ def evaluator_manifest_hash() -> str:
 
     package = Path(__file__).resolve().parents[1]
     paths = (
+        "experiments/matrix_artifacts.py",
         "online/evaluation_builder.py",
         "online/evidence.py",
         "online/gate.py",
@@ -123,9 +183,23 @@ def evaluator_manifest_hash() -> str:
 
 def _json(path: Path, artifact: str) -> dict[str, object]:
     try:
-        return strict_json_object(path.read_bytes(), artifact=artifact)
+        raw = path.read_bytes()
     except OSError as exc:
         raise ValueError(f"{artifact} is missing") from exc
+
+    def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        value: dict[str, object] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"{artifact} contains duplicate JSON key: {key}")
+            value[key] = item
+        return value
+
+    try:
+        json.loads(raw.decode("utf-8"), object_pairs_hook=reject_duplicates)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{artifact} is not valid UTF-8 JSON") from exc
+    return strict_json_object(raw, artifact=artifact)
 
 
 def _csv(path: Path, artifact: str) -> list[dict[str, str]]:
@@ -513,35 +587,116 @@ def _verify_selected_scope(
     return tuple(dict(task) for task in selected_rebuilt)
 
 
-def _environment_binding(metadata: Mapping[str, object]) -> str:
-    """Recompute the runner's stable platform/dependency binding."""
+def _wsl_raw_stream(
+    provenance: Mapping[str, object],
+    *,
+    stream: str,
+) -> tuple[bytes, list[str]]:
+    encoded = provenance.get(f"{stream}_raw_base64")
+    if not isinstance(encoded, str):
+        raise ValueError(f"WSL application provenance {stream} bytes are missing")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            f"WSL application provenance {stream} bytes are not canonical base64"
+        ) from exc
+    if base64.b64encode(raw).decode("ascii") != encoded:
+        raise ValueError(
+            f"WSL application provenance {stream} bytes are not canonical base64"
+        )
+    if len(raw) > MAX_WSL_VERSION_STREAM_BYTES:
+        raise ValueError(
+            f"WSL application provenance {stream} exceeds the evidence size limit"
+        )
+    if provenance.get(f"{stream}_sha256") != hashlib.sha256(raw).hexdigest():
+        raise ValueError(f"WSL application provenance {stream} hash mismatch")
+    try:
+        text = raw.decode("utf-16-le", errors="strict").lstrip("\ufeff")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"WSL application provenance {stream} is not valid UTF-16LE"
+        ) from exc
+    if "\x00" in text:
+        raise ValueError(f"WSL application provenance {stream} contains NUL text")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if provenance.get(f"{stream}_lines") != lines:
+        raise ValueError(f"WSL application provenance {stream} lines mismatch")
+    return raw, lines
 
-    return domain_hash(
-        "sacf-linux-netem-environment-binding-v1",
-        {
-            key: metadata.get(key)
-            for key in (
-                "platform_class",
-                "system",
-                "kernel_release",
-                "kernel_version",
-                "proc_version",
-                "python",
-                "python_executable",
-                "cpu",
-                "logical_cpu_count",
-                "physical_cpu_count",
-                "packages",
-            )
-        },
-    )
+
+def _verify_wsl_application_provenance(environment: Mapping[str, object]) -> None:
+    provenance = environment.get("wsl_application_provenance")
+    if not isinstance(provenance, dict) or set(provenance) != (
+        _WSL_APPLICATION_PROVENANCE_FIELDS
+    ):
+        raise ValueError("WSL application provenance schema is invalid")
+    if (
+        type(provenance.get("schema_version")) is not int
+        or provenance.get("schema_version") != WSL_APPLICATION_PROVENANCE_SCHEMA_VERSION
+        or provenance.get("source") != WSL_APPLICATION_PROVENANCE_SOURCE
+        or provenance.get("returncode") != 0
+        or type(provenance.get("returncode")) is not int
+        or provenance.get("stdout_encoding") != "utf-16-le"
+    ):
+        raise ValueError("WSL application provenance probe status is invalid")
+    executable_path = provenance.get("executable_path")
+    if (
+        executable_path != "/mnt/c/Windows/System32/wsl.exe"
+        or not PurePosixPath(str(executable_path)).is_absolute()
+        or type(provenance.get("executable_bytes")) is not int
+        or provenance.get("executable_bytes", 0) <= 0
+        or not is_sha256(provenance.get("executable_sha256"))
+        or provenance.get("argv") != [executable_path, "--version"]
+    ):
+        raise ValueError("WSL application provenance executable binding is invalid")
+    _stdout_raw, stdout_lines = _wsl_raw_stream(provenance, stream="stdout")
+    _stderr_raw, _stderr_lines = _wsl_raw_stream(provenance, stream="stderr")
+    parsed_version = provenance.get("parsed_version")
+    if not isinstance(parsed_version, str) or _WSL_VERSION_PATTERN.fullmatch(
+        parsed_version
+    ) is None:
+        raise ValueError("WSL application provenance semantic version is invalid")
+    try:
+        parsed_from_raw = _parse_wsl_application_version(stdout_lines)
+    except RuntimeError as exc:
+        raise ValueError("WSL application provenance version line is invalid") from exc
+    if parsed_from_raw != parsed_version:
+        raise ValueError("WSL application provenance parsed version mismatch")
+    if (
+        environment.get("wsl_application_version") != parsed_version
+        or environment.get("wsl_version_output") != stdout_lines
+        or environment.get("environment_binding_domain")
+        != WSL_ENVIRONMENT_BINDING_DOMAIN
+    ):
+        raise ValueError("WSL application provenance environment cross-binding mismatch")
 
 
 def _verify_environment(
     root: Path,
     manifest: Mapping[str, object],
+    *,
+    require_formal_provenance: bool = True,
 ) -> dict[str, object]:
     environment = _json(root / "environment.json", "execution environment")
+    if require_formal_provenance:
+        if (
+            set(environment) != _ENVIRONMENT_V2_FIELDS
+            or type(environment.get("environment_schema_version")) is not int
+            or environment.get("environment_schema_version") != 2
+            or environment.get("environment_binding_domain")
+            != WSL_ENVIRONMENT_BINDING_DOMAIN
+            or type(manifest.get("environment_schema_version")) is not int
+            or manifest.get("environment_schema_version") != 2
+            or manifest.get("environment_binding_domain")
+            != WSL_ENVIRONMENT_BINDING_DOMAIN
+        ):
+            raise ValueError("formal execution environment requires exact schema v2")
+    elif frozenset(environment) not in {
+        _ENVIRONMENT_V1_FIELDS,
+        _ENVIRONMENT_V2_FIELDS,
+    }:
+        raise ValueError("execution environment schema is invalid")
     platform_class = environment.get("platform_class")
     if (
         platform_class not in {"WSL2", "native_linux"}
@@ -592,8 +747,21 @@ def _verify_environment(
             or not environment.get("wsl_application_version")
         ):
             raise ValueError("WSL2 execution environment provenance is incomplete")
-    elif environment.get("is_wsl2") is not False:
-        raise ValueError("native Linux evidence is incorrectly marked as WSL2")
+        if require_formal_provenance:
+            _verify_wsl_application_provenance(environment)
+        elif environment.get("wsl_application_provenance") is not None:
+            _verify_wsl_application_provenance(environment)
+    else:
+        kernel_identity = f"{kernel_release} {kernel_version} {proc_version}".lower()
+        if (
+            environment.get("is_wsl2") is not False
+            or "microsoft" in kernel_identity
+            or re.search(r"\bwsl(?:2)?\b", kernel_identity) is not None
+            or environment.get("wsl_application_provenance") is not None
+            or environment.get("wsl_application_version") is not None
+            or environment.get("wsl_version_output") != []
+        ):
+            raise ValueError("native Linux evidence contains WSL provenance")
     binding = environment.get("environment_binding_hash")
     if binding != _environment_binding(environment):
         raise ValueError("execution environment binding hash mismatch")

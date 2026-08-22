@@ -45,10 +45,13 @@ from sacf_rl.experiments.experiment_config import CONTENT_PARAMETERS, load_exper
 from sacf_rl.experiments.matrix_artifacts import (
     AttemptJournal,
     RunLock,
+    WSL_ENVIRONMENT_BINDING_DOMAIN,
+    assert_wsl_application_provenance_unchanged,
     atomic_write_csv,
     atomic_write_json,
     atomic_write_text,
     enforce_free_space,
+    environment_binding as _environment_binding,
     environment_metadata,
     git_state,
     hash_path,
@@ -301,6 +304,88 @@ def _validate_registered_project_snapshot(
         != snapshot.get("security_policy_hash")
     ):
         raise RuntimeError("registered project config snapshot binding changed")
+
+
+def _strict_json_object(path: Path, *, artifact: str) -> tuple[dict[str, object], bytes]:
+    """Read a resume-bound JSON object without accepting ambiguous encodings."""
+
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"{artifact} is missing or is not a regular file")
+    try:
+        raw = path.read_bytes()
+
+        def reject_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise RuntimeError(f"{artifact} contains duplicate JSON key: {key}")
+                result[key] = value
+            return result
+
+        def reject_nonfinite(value: str) -> object:
+            raise RuntimeError(f"{artifact} contains non-finite JSON value: {value}")
+
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=reject_duplicates,
+            parse_constant=reject_nonfinite,
+        )
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"{artifact} is not valid UTF-8 JSON") from exc
+    if not isinstance(value, dict):
+        raise RuntimeError(f"{artifact} root is not an object")
+    return value, raw
+
+
+def _validate_resume_environment(
+    output: Path,
+    fresh_environment: Mapping[str, object],
+) -> None:
+    """Fail closed before a resume can extend an old or re-signed environment."""
+
+    existing, environment_bytes = _strict_json_object(
+        output / "environment.json",
+        artifact="resume environment.json",
+    )
+    fresh_hash = fresh_environment.get("environment_binding_hash")
+    if (
+        set(existing) != set(fresh_environment)
+        or type(existing.get("environment_schema_version")) is not int
+        or existing.get("environment_schema_version") != 2
+        or existing.get("environment_binding_domain") != WSL_ENVIRONMENT_BINDING_DOMAIN
+        or type(fresh_environment.get("environment_schema_version")) is not int
+        or fresh_environment.get("environment_schema_version") != 2
+        or fresh_environment.get("environment_binding_domain")
+        != WSL_ENVIRONMENT_BINDING_DOMAIN
+        or existing.get("environment_binding_hash") != _environment_binding(existing)
+        or fresh_hash != _environment_binding(fresh_environment)
+        or existing.get("environment_binding_hash") != fresh_hash
+    ):
+        raise RuntimeError(
+            "resume environment differs from the exact schema-v2 dependency/platform binding"
+        )
+
+    manifest, _manifest_bytes = _strict_json_object(
+        output / "manifest.json",
+        artifact="resume manifest.json",
+    )
+    files = manifest.get("files")
+    environment_record = files.get("environment.json") if isinstance(files, dict) else None
+    if (
+        type(manifest.get("schema_version")) is not int
+        or manifest.get("schema_version") != 1
+        or manifest.get("platform_class") != existing.get("platform_class")
+        or type(manifest.get("environment_schema_version")) is not int
+        or manifest.get("environment_schema_version") != 2
+        or manifest.get("environment_binding_domain") != WSL_ENVIRONMENT_BINDING_DOMAIN
+        or manifest.get("environment_binding_hash") != fresh_hash
+        or not isinstance(environment_record, dict)
+        or set(environment_record) != {"bytes", "sha256"}
+        or environment_record.get("bytes") != len(environment_bytes)
+        or environment_record.get("sha256")
+        != hashlib.sha256(environment_bytes).hexdigest()
+    ):
+        raise RuntimeError("resume manifest and environment bindings differ")
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -1225,30 +1310,6 @@ def _binding_hash(label: str, paths: Sequence[Path]) -> str:
             # Absolute host paths are provenance, not identity.  Omitting them
             # keeps task keys stable when the frozen bundle moves into WSL2.
             "artifacts": artifacts,
-        },
-    )
-
-
-def _environment_binding(metadata: Mapping[str, object]) -> str:
-    """Bind dependencies and execution platform without volatile load/memory values."""
-
-    return domain_hash(
-        "sacf-linux-netem-environment-binding-v1",
-        {
-            key: metadata.get(key)
-            for key in (
-                "platform_class",
-                "system",
-                "kernel_release",
-                "kernel_version",
-                "proc_version",
-                "python",
-                "python_executable",
-                "cpu",
-                "logical_cpu_count",
-                "physical_cpu_count",
-                "packages",
-            )
         },
     )
 
@@ -2192,6 +2253,7 @@ def _rebuild_from_attempts(
     skipped: list[dict[str, object]],
     bootstrap_replicates: int,
     seed: int,
+    environment: Mapping[str, object],
 ) -> dict[str, object]:
     frozen_timeout_s = _frozen_plan_timeout_s(plan)
     records = journal.records()
@@ -2319,7 +2381,6 @@ def _rebuild_from_attempts(
         expected_tasks=expected_tasks,
         analysis_only_count=analysis_only_count,
     )
-    journal.publish_attempt_history()
     skipped_path = output / "skipped.json"
     if not skipped_path.is_file():
         atomic_write_json(skipped_path, skipped)
@@ -2333,6 +2394,8 @@ def _rebuild_from_attempts(
         output / "failures.json",
         *derived,
     ]
+    assert_wsl_application_provenance_unchanged(environment)
+    journal.publish_attempt_history()
     journal.register_files(
         core,
         plan_hash=plan["plan_hash"],
@@ -3029,7 +3092,9 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         require_optional("sb3_contrib", feature="PPO netem experiments", extra="rl")
 
     repository = git_state(project_root)
-    run_environment = environment_metadata()
+    run_environment = environment_metadata(
+        require_wsl_application_provenance=True,
+    )
     run_environment["environment_binding_hash"] = _environment_binding(run_environment)
     output = Path(args.output).resolve()
     if args.apply and repository["dirty"]:
@@ -3225,12 +3290,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 )
             if _frozen_plan_timeout_s(existing_plan) != frozen_timeout_s:
                 raise RuntimeError("resume timeout_s differs from the frozen matrix plan")
-            existing_environment_path = output / "environment.json"
-            if not existing_environment_path.is_file():
-                raise RuntimeError("resume output is missing environment.json")
-            existing_environment = json.loads(existing_environment_path.read_text(encoding="utf-8"))
-            if existing_environment.get("environment_binding_hash") != run_environment["environment_binding_hash"]:
-                raise RuntimeError("resume environment differs from the frozen dependency/platform binding")
+            _validate_resume_environment(output, run_environment)
             project_snapshot_path = output / "project_config_snapshot.json"
             if not project_snapshot_path.is_file():
                 raise RuntimeError("resume output is missing project_config_snapshot.json")
@@ -3391,6 +3451,8 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 "measurement_class": "controlled_emulation",
                 "result_class": applied_result_class,
             })
+        if not args.apply:
+            assert_wsl_application_provenance_unchanged(run_environment)
         journal.register_files(
             [
                 output / "full_matrix_plan.json",
@@ -3409,6 +3471,8 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             ],
             plan_hash=plan["plan_hash"],
             platform_class=run_environment["platform_class"],
+            environment_schema_version=run_environment["environment_schema_version"],
+            environment_binding_domain=run_environment["environment_binding_domain"],
             environment_binding_hash=run_environment["environment_binding_hash"],
             project_config_hash=project_snapshot["project_config_hash"],
             security_policy_hash=project_snapshot["security_policy_hash"],
@@ -3485,6 +3549,8 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
         ],
             plan_hash=plan["plan_hash"],
             platform_class=run_environment["platform_class"],
+            environment_schema_version=run_environment["environment_schema_version"],
+            environment_binding_domain=run_environment["environment_binding_domain"],
             environment_binding_hash=run_environment["environment_binding_hash"],
             project_config_hash=project_snapshot["project_config_hash"],
             security_policy_hash=project_snapshot["security_policy_hash"],
@@ -3503,6 +3569,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
                 skipped=skipped,
                 bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
                 seed=config.seed,
+                environment=run_environment,
             )
             return {
                 "status": "complete",
@@ -3595,6 +3662,7 @@ def _run(args: argparse.Namespace, certificate_directory: Path) -> dict[str, obj
             skipped=skipped,
             bootstrap_replicates=int(_arg(args, "bootstrap_replicates", 2000)),
             seed=config.seed,
+            environment=run_environment,
         )
         if interrupted is not None:
             raise interrupted

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 from datetime import datetime, timezone
 import hashlib
@@ -12,6 +13,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -32,6 +34,29 @@ from sacf_rl.experiments.matrix_plan import (
 ATTEMPT_SCHEMA_VERSION = 1
 MANIFEST_SCHEMA_VERSION = 1
 ARTIFACT_HASH_DOMAIN = "sacf-linux-netem-artifact-tree-v1"
+WSL_APPLICATION_PROVENANCE_SCHEMA_VERSION = 1
+WSL_APPLICATION_PROVENANCE_SOURCE = "absolute_wsl_exe_version_probe"
+WSL_ENVIRONMENT_BINDING_DOMAIN = "sacf-linux-netem-environment-binding-v2"
+LEGACY_ENVIRONMENT_BINDING_DOMAIN = "sacf-linux-netem-environment-binding-v1"
+MAX_WSL_VERSION_STREAM_BYTES = 1024 * 1024
+_WSL_VERSION_PATTERN = re.compile(
+    r"(?<![0-9.])(\d+\.\d+\.\d+(?:\.\d+)?)(?![0-9.])"
+)
+_WSL_PRODUCT_LINE_PATTERN = re.compile(r"^WSL(?=[^A-Za-z0-9]|$)", re.IGNORECASE)
+_FIXED_WSL_EXECUTABLE = Path("/mnt/c/Windows/System32/wsl.exe")
+_STABLE_ENVIRONMENT_FIELDS = (
+    "platform_class",
+    "system",
+    "kernel_release",
+    "kernel_version",
+    "proc_version",
+    "python",
+    "python_executable",
+    "cpu",
+    "logical_cpu_count",
+    "physical_cpu_count",
+    "packages",
+)
 
 
 def utc_now() -> str:
@@ -136,7 +161,241 @@ def git_state(project_root: Path) -> dict[str, object]:
     }
 
 
-def environment_metadata() -> dict[str, object]:
+def _resolve_wsl_executable() -> Path:
+    """Resolve only the allowlisted Windows-owned WSL launcher."""
+
+    candidate = _FIXED_WSL_EXECUTABLE
+    if not candidate.is_absolute():
+        raise RuntimeError("WSL application provenance fixed executable is not absolute")
+    if candidate.is_symlink():
+        raise RuntimeError("WSL application provenance fixed executable is a symlink")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"WSL application provenance fixed executable is unavailable: {candidate}"
+        ) from exc
+    if not resolved.is_file():
+        raise RuntimeError(
+            f"WSL application provenance fixed executable is not a regular file: {resolved}"
+        )
+    return resolved
+
+
+def _stat_identity(value: os.stat_result) -> list[int]:
+    return [
+        int(value.st_dev),
+        int(value.st_ino),
+        int(value.st_size),
+        int(value.st_mtime_ns),
+    ]
+
+
+def _stable_executable_record(path: Path) -> dict[str, object]:
+    """Hash one regular executable through a stable, no-follow file descriptor."""
+
+    try:
+        path_before = path.lstat()
+    except OSError as exc:
+        raise RuntimeError(
+            f"WSL application provenance executable cannot be inspected: {path}"
+        ) from exc
+    if stat.S_ISLNK(path_before.st_mode) or not stat.S_ISREG(path_before.st_mode):
+        raise RuntimeError(
+            f"WSL application provenance executable is not a regular non-symlink: {path}"
+        )
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(
+            f"WSL application provenance executable cannot be opened safely: {path}"
+        ) from exc
+    try:
+        descriptor_before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(descriptor_before.st_mode)
+            or _stat_identity(path_before) != _stat_identity(descriptor_before)
+        ):
+            raise RuntimeError(
+                "WSL application provenance executable changed before stable read"
+            )
+        digest = hashlib.sha256()
+        byte_count = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            byte_count += len(chunk)
+        descriptor_after = os.fstat(descriptor)
+        try:
+            path_after = path.lstat()
+        except OSError as exc:
+            raise RuntimeError(
+                "WSL application provenance executable disappeared during stable read"
+            ) from exc
+        if (
+            _stat_identity(descriptor_before) != _stat_identity(descriptor_after)
+            or _stat_identity(descriptor_after) != _stat_identity(path_after)
+            or byte_count != descriptor_after.st_size
+        ):
+            raise RuntimeError(
+                "WSL application provenance executable changed during stable read"
+            )
+        return {
+            "bytes": byte_count,
+            "sha256": digest.hexdigest(),
+            "identity": _stat_identity(descriptor_after),
+        }
+    finally:
+        os.close(descriptor)
+
+
+def _decode_wsl_version_stream(raw: bytes, *, label: str) -> tuple[str, list[str]]:
+    if len(raw) > MAX_WSL_VERSION_STREAM_BYTES:
+        raise RuntimeError(
+            f"WSL application provenance {label} exceeds the evidence size limit"
+        )
+    try:
+        text = raw.decode("utf-16-le", errors="strict").lstrip("\ufeff")
+    except UnicodeDecodeError as exc:
+        raise RuntimeError(
+            f"WSL application provenance {label} is not valid UTF-16LE"
+        ) from exc
+    if "\x00" in text:
+        raise RuntimeError(f"WSL application provenance {label} contains NUL text")
+    return text, [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def _parse_wsl_application_version(lines: Iterable[str]) -> str:
+    normalized = list(lines)
+    if (
+        not normalized
+        or any(not isinstance(line, str) or not line for line in normalized)
+        or _WSL_PRODUCT_LINE_PATTERN.match(normalized[0]) is None
+    ):
+        raise RuntimeError(
+            "WSL application provenance first line does not identify the WSL product"
+        )
+    matches = _WSL_VERSION_PATTERN.findall(normalized[0])
+    if len(matches) != 1:
+        raise RuntimeError(
+            "WSL application provenance first line has an ambiguous semantic version"
+        )
+    return matches[0]
+
+
+def _probe_wsl_application_provenance(
+    executable: str | Path | None = None,
+) -> dict[str, object]:
+    """Capture one fail-closed, byte-bound ``wsl.exe --version`` probe."""
+
+    path = _resolve_wsl_executable() if executable is None else Path(executable)
+    if not path.is_absolute():
+        raise RuntimeError("WSL application provenance executable is not absolute")
+    try:
+        path = path.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError(
+            f"WSL application provenance executable is unavailable: {path}"
+        ) from exc
+    if not path.is_file():
+        raise RuntimeError(
+            f"WSL application provenance executable is not a regular file: {path}"
+        )
+    executable_record = _stable_executable_record(path)
+    argv = [str(path), "--version"]
+    try:
+        probe = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            timeout=15,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("WSL application provenance probe could not execute") from exc
+    stdout = bytes(probe.stdout)
+    stderr = bytes(probe.stderr)
+    _stdout_text, stdout_lines = _decode_wsl_version_stream(stdout, label="stdout")
+    _stderr_text, stderr_lines = _decode_wsl_version_stream(stderr, label="stderr")
+    if probe.returncode != 0:
+        raise RuntimeError(
+            "WSL application provenance probe returned "
+            f"non-zero status {probe.returncode}"
+        )
+    parsed_version = _parse_wsl_application_version(stdout_lines)
+    ending_executable_record = _stable_executable_record(path)
+    if ending_executable_record != executable_record:
+        raise RuntimeError(
+            "WSL application provenance executable changed during the version probe"
+        )
+    return {
+        "schema_version": WSL_APPLICATION_PROVENANCE_SCHEMA_VERSION,
+        "source": WSL_APPLICATION_PROVENANCE_SOURCE,
+        "executable_path": str(path),
+        "executable_bytes": executable_record["bytes"],
+        "executable_sha256": executable_record["sha256"],
+        "argv": argv,
+        "returncode": int(probe.returncode),
+        "stdout_encoding": "utf-16-le",
+        "stdout_raw_base64": base64.b64encode(stdout).decode("ascii"),
+        "stderr_raw_base64": base64.b64encode(stderr).decode("ascii"),
+        "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+        "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
+        "stdout_lines": stdout_lines,
+        "stderr_lines": stderr_lines,
+        "parsed_version": parsed_version,
+    }
+
+
+def assert_wsl_application_provenance_unchanged(
+    environment: Mapping[str, object],
+) -> None:
+    """Re-probe the WSL application before publishing a completed run."""
+
+    if environment.get("platform_class") != "WSL2":
+        return
+    expected = environment.get("wsl_application_provenance")
+    if not isinstance(expected, dict):
+        raise RuntimeError("formal WSL environment lacks application provenance")
+    observed = _probe_wsl_application_provenance()
+    if observed != expected:
+        raise RuntimeError("WSL application provenance changed during the run")
+
+
+def environment_binding(metadata: Mapping[str, object]) -> str:
+    """Bind stable platform, dependency, and WSL application provenance."""
+
+    stable = {key: metadata.get(key) for key in _STABLE_ENVIRONMENT_FIELDS}
+    if metadata.get("environment_schema_version") == 2:
+        stable.update({
+            "environment_schema_version": metadata.get("environment_schema_version"),
+            "environment_binding_domain": metadata.get("environment_binding_domain"),
+            "is_wsl2": metadata.get("is_wsl2"),
+            "network_execution": metadata.get("network_execution"),
+            "measurement_class": metadata.get("measurement_class"),
+            "os_release": metadata.get("os_release"),
+            "ubuntu_version": metadata.get("ubuntu_version"),
+            "wsl_application_version": metadata.get("wsl_application_version"),
+            "wsl_version_output": metadata.get("wsl_version_output"),
+            "wsl_application_provenance": metadata.get(
+                "wsl_application_provenance"
+            ),
+        })
+        domain = WSL_ENVIRONMENT_BINDING_DOMAIN
+    else:
+        domain = LEGACY_ENVIRONMENT_BINDING_DOMAIN
+    return domain_hash(domain, stable)
+
+
+def environment_metadata(
+    *,
+    require_wsl_application_provenance: bool = False,
+) -> dict[str, object]:
     proc_version = ""
     try:
         proc_version = Path("/proc/version").read_text(encoding="utf-8", errors="replace").strip()
@@ -196,32 +455,29 @@ def environment_metadata() -> dict[str, object]:
         load_average: list[float] | None = [float(value) for value in os.getloadavg()]
     except (AttributeError, OSError):
         load_average = None
-    wsl_application_version = os.environ.get("SACF_WSL_VERSION")
+    declared_wsl_version = os.environ.get("SACF_WSL_VERSION")
+    wsl_application_version: str | None = None
     wsl_version_output: list[str] = []
+    wsl_application_provenance: dict[str, object] | None = None
     if wsl:
-        wsl_executable = shutil.which("wsl.exe")
-        if wsl_executable is not None:
-            try:
-                probe = subprocess.run(
-                    [wsl_executable, "--version"],
-                    check=False,
-                    capture_output=True,
-                    timeout=15,
-                    shell=False,
+        try:
+            wsl_application_provenance = _probe_wsl_application_provenance()
+        except RuntimeError:
+            if require_wsl_application_provenance:
+                raise
+            wsl_application_version = declared_wsl_version
+        else:
+            wsl_application_version = str(wsl_application_provenance["parsed_version"])
+            wsl_version_output = list(wsl_application_provenance["stdout_lines"])
+            if (
+                require_wsl_application_provenance
+                and declared_wsl_version is not None
+                and declared_wsl_version != wsl_application_version
+            ):
+                raise RuntimeError(
+                    "SACF_WSL_VERSION differs from the live WSL application probe"
                 )
-                decoded = probe.stdout.decode("utf-16-le", errors="replace")
-                wsl_version_output = [
-                    line.strip() for line in decoded.splitlines() if line.strip()
-                ]
-                if wsl_application_version is None:
-                    for line in wsl_version_output:
-                        match = re.search(r"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b", line)
-                        if match:
-                            wsl_application_version = match.group(1)
-                            break
-            except (OSError, subprocess.SubprocessError):
-                pass
-    return {
+    payload: dict[str, object] = {
         "created_utc": utc_now(),
         "platform_class": platform_class,
         "network_execution": "linux_netns_veth_tc_netem",
@@ -247,6 +503,15 @@ def environment_metadata() -> dict[str, object]:
         "load_average_1_5_15": load_average,
         "packages": packages,
     }
+    if require_wsl_application_provenance:
+        payload["environment_schema_version"] = 2
+        payload["environment_binding_domain"] = WSL_ENVIRONMENT_BINDING_DOMAIN
+        payload["wsl_application_provenance"] = wsl_application_provenance
+    elif wsl_application_provenance is not None:
+        payload["environment_schema_version"] = 2
+        payload["wsl_application_provenance"] = wsl_application_provenance
+        payload["environment_binding_domain"] = WSL_ENVIRONMENT_BINDING_DOMAIN
+    return payload
 
 
 class RunLock:

@@ -576,10 +576,17 @@ def test_applied_runner_registers_effective_project_config_and_resume_rejects_ch
     )
     fixture_environment = linux_netem_runner.environment_metadata()
     fixture_environment["platform_class"] = "native_linux"
+    fixture_environment["environment_schema_version"] = 2
+    fixture_environment["environment_binding_domain"] = (
+        "sacf-linux-netem-environment-binding-v2"
+    )
+    fixture_environment["wsl_application_provenance"] = None
+    fixture_environment["wsl_application_version"] = None
+    fixture_environment["wsl_version_output"] = []
     monkeypatch.setattr(
         linux_netem_runner,
         "environment_metadata",
-        lambda: dict(fixture_environment),
+        lambda **_kwargs: dict(fixture_environment),
     )
     monkeypatch.setattr(
         linux_netem_runner,

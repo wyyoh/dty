@@ -63,6 +63,8 @@ python -m sacf_rl linux-netem \
 
 Inspect `full_matrix_plan.json`, `analysis_only_oracle_plan.json`, `storage_plan.json`, `model_freeze_manifest.json`, `environment.json`, and `git_state.json`. The storage estimate includes reusable source payloads, structured per-block reserve, QUIC qlog reserve and a safety factor. Applied execution enforces this estimate as a hard free-space gate. Increase the floor with `--minimum-free-gib` when operational policy requires it.
 
+Formal dry and applied runs require environment schema v2. Before creating the output root, the runner probes the allowlisted absolute `/mnt/c/Windows/System32/wsl.exe` with `--version`, records the executable byte count and SHA-256 plus the exact stdout/stderr bytes and parsed WSL application version, and includes that record in the environment binding. It repeats the probe immediately before publishing the final manifest. `SACF_WSL_VERSION` is not accepted as a substitute for this live proof. Legacy schema-v1 roots remain diagnostic artifacts only and cannot enter the formal evaluation/promotion path.
+
 ## Seven-profile capability validation
 
 Before any transfer timing run, validate the complete profile catalogue on the

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -14,9 +15,11 @@ from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.experiments.matrix_artifacts import (
     AttemptJournal,
+    WSL_ENVIRONMENT_BINDING_DOMAIN,
     atomic_write_csv,
     atomic_write_json,
     atomic_write_text,
+    environment_binding,
 )
 from sacf_rl.experiments.linux_netem_runner import (
     _bind_project_snapshot_to_plan,
@@ -113,6 +116,9 @@ def _directional_seeds(base_seed: int) -> dict[str, int]:
 
 
 def _environment() -> dict[str, object]:
+    stdout = "WSL version: 2.7.12.0\r\nKernel version: 6.18.33.2\r\n".encode(
+        "utf-16-le"
+    )
     payload: dict[str, object] = {
         "created_utc": "2026-08-21T00:00:00+00:00",
         "platform_class": "WSL2",
@@ -120,7 +126,32 @@ def _environment() -> dict[str, object]:
         "measurement_class": "controlled_emulation",
         "is_wsl2": True,
         "wsl_application_version": "2.7.12.0",
-        "wsl_version_output": ["WSL version: 2.7.12.0"],
+        "wsl_version_output": [
+            "WSL version: 2.7.12.0",
+            "Kernel version: 6.18.33.2",
+        ],
+        "environment_schema_version": 2,
+        "environment_binding_domain": WSL_ENVIRONMENT_BINDING_DOMAIN,
+        "wsl_application_provenance": {
+            "schema_version": 1,
+            "source": "absolute_wsl_exe_version_probe",
+            "executable_path": "/mnt/c/Windows/System32/wsl.exe",
+            "executable_bytes": 278528,
+            "executable_sha256": "f" * 64,
+            "argv": ["/mnt/c/Windows/System32/wsl.exe", "--version"],
+            "returncode": 0,
+            "stdout_encoding": "utf-16-le",
+            "stdout_raw_base64": base64.b64encode(stdout).decode("ascii"),
+            "stderr_raw_base64": "",
+            "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+            "stdout_lines": [
+                "WSL version: 2.7.12.0",
+                "Kernel version: 6.18.33.2",
+            ],
+            "stderr_lines": [],
+            "parsed_version": "2.7.12.0",
+        },
         "system": "Linux",
         "kernel_release": "6.18.33.2-microsoft-standard-WSL2",
         "kernel_version": "#1 SMP Microsoft WSL2",
@@ -144,25 +175,7 @@ def _environment() -> dict[str, object]:
             "aioquic": "1.3.0",
         },
     }
-    payload["environment_binding_hash"] = domain_hash(
-        "sacf-linux-netem-environment-binding-v1",
-        {
-            key: payload.get(key)
-            for key in (
-                "platform_class",
-                "system",
-                "kernel_release",
-                "kernel_version",
-                "proc_version",
-                "python",
-                "python_executable",
-                "cpu",
-                "logical_cpu_count",
-                "physical_cpu_count",
-                "packages",
-            )
-        },
-    )
+    payload["environment_binding_hash"] = environment_binding(payload)
     return payload
 
 
@@ -676,6 +689,8 @@ def _write_controlled_run(
         (root / name for name in core),
         plan_hash=plan["plan_hash"],
         platform_class=environment["platform_class"],
+        environment_schema_version=environment["environment_schema_version"],
+        environment_binding_domain=environment["environment_binding_domain"],
         environment_binding_hash=environment["environment_binding_hash"],
         project_config_hash=project_snapshot["project_config_hash"],
         security_policy_hash=project_snapshot["security_policy_hash"],
