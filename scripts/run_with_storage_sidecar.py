@@ -341,7 +341,8 @@ ROOT_MANIFEST_EXACT_FIELDS = frozenset(
     {
         "attempt_count", "attempt_index", "attempts", "completed_transfer_count",
         "created_utc", "effective_task_count", "effective_transfer_count",
-        "environment_binding_hash", "execution_scope", "failed_attempt_count",
+        "environment_binding_domain", "environment_binding_hash",
+        "environment_schema_version", "execution_scope", "failed_attempt_count",
         "files", "latest_attempt", "measurement_class", "network_execution",
         "plan_hash", "planned_analysis_only", "planned_deployable_transfers",
         "planning_only", "platform_class", "platform_class_required",
@@ -350,6 +351,9 @@ ROOT_MANIFEST_EXACT_FIELDS = frozenset(
         "selected_deployable_transfers", "skipped_task_count", "sources",
         "timeout_s", "updated_utc",
     }
+)
+ROOT_MANIFEST_ENVIRONMENT_FIELDS = frozenset(
+    {"environment_schema_version", "environment_binding_domain"}
 )
 
 
@@ -5587,16 +5591,47 @@ def _validate_root_manifest_metadata(
     plan: Mapping[str, object],
     environment: Mapping[str, object],
     expected_tasks: Mapping[str, Mapping[str, object]],
+    diagnostic_allow_legacy_environment_v1: bool = False,
 ) -> None:
     """Bind the journal's production summary to independently verified artifacts."""
 
+    if type(diagnostic_allow_legacy_environment_v1) is not bool:
+        raise StorageSidecarError("legacy environment diagnostic opt-in is malformed")
+    legacy_environment_v1_diagnostic = (
+        diagnostic_allow_legacy_environment_v1
+        and ROOT_MANIFEST_ENVIRONMENT_FIELDS.isdisjoint(environment)
+        and ROOT_MANIFEST_ENVIRONMENT_FIELDS.isdisjoint(manifest)
+    )
+    expected_manifest_fields = set(ROOT_MANIFEST_EXACT_FIELDS)
+    if legacy_environment_v1_diagnostic:
+        # This branch exists only so already-completed pre-schema-v2 evidence can
+        # still receive a read-only diagnostic closure check.  Formal sidecar
+        # generation and verification never enable it and therefore require v2.
+        expected_manifest_fields.difference_update(ROOT_MANIFEST_ENVIRONMENT_FIELDS)
     _require_exact_keys(
-        manifest, set(ROOT_MANIFEST_EXACT_FIELDS), label="run manifest"
+        manifest, expected_manifest_fields, label="run manifest"
     )
     if type(manifest.get("schema_version")) is not int or manifest.get(
         "schema_version"
     ) != 1:
         raise StorageSidecarError("run manifest schema version differs")
+    if not legacy_environment_v1_diagnostic and (
+        type(environment.get("environment_schema_version")) is not int
+        or environment.get("environment_schema_version") != 2
+        or environment.get("environment_binding_domain")
+        != WSL_ENVIRONMENT_BINDING_DOMAIN
+        or type(manifest.get("environment_schema_version")) is not int
+        or manifest.get("environment_schema_version") != 2
+        or manifest.get("environment_binding_domain")
+        != WSL_ENVIRONMENT_BINDING_DOMAIN
+        or manifest.get("environment_schema_version")
+        != environment.get("environment_schema_version")
+        or manifest.get("environment_binding_domain")
+        != environment.get("environment_binding_domain")
+    ):
+        raise StorageSidecarError(
+            "run manifest/environment schema-v2 binding differs"
+        )
     created = _parse_utc(manifest.get("created_utc"), label="run manifest created_utc")
     updated = _parse_utc(manifest.get("updated_utc"), label="run manifest updated_utc")
     if updated < created:
@@ -6065,7 +6100,16 @@ def _collect_run_artifacts(
     expected_qlogs: int,
     expected_task_keys: Sequence[str],
     expected_qlog_task_keys: Sequence[str],
+    diagnostic_allow_legacy_environment_v1: bool = False,
 ) -> dict[str, object]:
+    """Verify a completed run tree with formal schema-v2 environment binding.
+
+    ``diagnostic_allow_legacy_environment_v1`` is a read-only compatibility
+    boundary for already-completed pre-schema-v2 evidence.  Production
+    postflight generation and sidecar verification deliberately use the default
+    and cannot upgrade legacy evidence to formal schema-v2 eligibility.
+    """
+
     task_keys = list(expected_task_keys)
     qlog_task_keys = list(expected_qlog_task_keys)
     if (
@@ -6119,6 +6163,9 @@ def _collect_run_artifacts(
         plan=plan,
         environment=environment,
         expected_tasks=expected_tasks,
+        diagnostic_allow_legacy_environment_v1=(
+            diagnostic_allow_legacy_environment_v1
+        ),
     )
     entries, attempt_records, source_records = _manifest_entries(
         snapshot, manifest, expected_tasks=expected_tasks

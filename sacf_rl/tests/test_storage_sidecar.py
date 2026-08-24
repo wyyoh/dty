@@ -270,6 +270,7 @@ def _build_run_root(
     *,
     config_hash: str = "b" * 64,
     git_commit: str = "a" * 40,
+    legacy_environment_v1_diagnostic: bool = False,
 ) -> tuple[Path, str]:
     root = tmp_path / "run"
     root.mkdir()
@@ -283,6 +284,13 @@ def _build_run_root(
         "python": "3.12.0",
         "packages": {"sacf-rl": "0.1.0"},
     }
+    if not legacy_environment_v1_diagnostic:
+        environment.update(
+            {
+                "environment_schema_version": 2,
+                "environment_binding_domain": sidecar.WSL_ENVIRONMENT_BINDING_DOMAIN,
+            }
+        )
     environment_binding_hash = sidecar.environment_binding(environment)
     environment["environment_binding_hash"] = environment_binding_hash
     _write_json(root / "environment.json", environment)
@@ -1076,9 +1084,7 @@ def _build_run_root(
         ),
         "attempt_manifest_sha256": sidecar.sha256_file(attempt_manifest),
     }
-    _write_json(
-        root / "manifest.json",
-        {
+    manifest: dict[str, object] = {
             "schema_version": 1,
             "created_utc": "2026-08-22T00:00:00+00:00",
             "updated_utc": "2026-08-22T00:00:01+00:00",
@@ -1115,8 +1121,15 @@ def _build_run_root(
                 }
             },
             "attempts": {task_key: [attempt_index_row]},
-        },
-    )
+        }
+    if not legacy_environment_v1_diagnostic:
+        manifest.update(
+            {
+                "environment_schema_version": 2,
+                "environment_binding_domain": sidecar.WSL_ENVIRONMENT_BINDING_DOMAIN,
+            }
+        )
+    _write_json(root / "manifest.json", manifest)
     return root, str(plan["plan_hash"])
 
 
@@ -1188,7 +1201,12 @@ def _resign_attempt_and_csv(root: Path, attempt: dict[str, object]) -> None:
     _refresh_root_manifest_file(root, "attempts.csv")
 
 
-def _collect_fixture_run(root: Path, plan_hash: str) -> dict[str, object]:
+def _collect_fixture_run(
+    root: Path,
+    plan_hash: str,
+    *,
+    diagnostic_allow_legacy_environment_v1: bool = False,
+) -> dict[str, object]:
     return sidecar._collect_run_artifacts(
         root,
         expected_plan_hash=plan_hash,
@@ -1196,6 +1214,9 @@ def _collect_fixture_run(root: Path, plan_hash: str) -> dict[str, object]:
         expected_qlogs=1,
         expected_task_keys=[FIXTURE_TASK_KEY],
         expected_qlog_task_keys=[FIXTURE_TASK_KEY],
+        diagnostic_allow_legacy_environment_v1=(
+            diagnostic_allow_legacy_environment_v1
+        ),
     )
 
 
@@ -3850,6 +3871,107 @@ def test_run_artifact_closure_rejects_missing_root_manifest_metadata(
         _collect_fixture_run(root, plan_hash)
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "missing", "error"),
+    [
+        (
+            "environment_schema_version",
+            None,
+            True,
+            "run manifest fields differ",
+        ),
+        (
+            "environment_schema_version",
+            True,
+            False,
+            "schema-v2 binding differs",
+        ),
+        (
+            "environment_schema_version",
+            3,
+            False,
+            "schema-v2 binding differs",
+        ),
+        (
+            "environment_binding_domain",
+            "fabricated-environment-domain",
+            False,
+            "schema-v2 binding differs",
+        ),
+    ],
+)
+def test_run_artifact_closure_rejects_root_manifest_environment_contract_errors(
+    tmp_path: Path,
+    field: str,
+    value: object,
+    missing: bool,
+    error: str,
+) -> None:
+    root, plan_hash = _build_run_root(tmp_path)
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if missing:
+        manifest.pop(field)
+    else:
+        manifest[field] = value
+    _write_json(manifest_path, manifest)
+    with pytest.raises(sidecar.StorageSidecarError, match=error):
+        _collect_fixture_run(root, plan_hash)
+
+
+@pytest.mark.parametrize("coherent_forgery", [False, True])
+def test_run_artifact_closure_rejects_fully_resigned_environment_contract(
+    tmp_path: Path,
+    coherent_forgery: bool,
+) -> None:
+    root, plan_hash = _build_run_root(tmp_path)
+    environment_path = root / "environment.json"
+    environment = json.loads(environment_path.read_text(encoding="utf-8"))
+    environment["environment_schema_version"] = 3
+    environment["environment_binding_domain"] = "fabricated-environment-domain"
+    environment.pop("environment_binding_hash")
+    environment["environment_binding_hash"] = sidecar.environment_binding(environment)
+    _write_json(environment_path, environment)
+
+    manifest_path = root / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["environment_binding_hash"] = environment["environment_binding_hash"]
+    if coherent_forgery:
+        manifest["environment_schema_version"] = environment[
+            "environment_schema_version"
+        ]
+        manifest["environment_binding_domain"] = environment[
+            "environment_binding_domain"
+        ]
+    manifest["files"]["environment.json"] = {
+        "bytes": environment_path.stat().st_size,
+        "sha256": sidecar.sha256_file(environment_path),
+    }
+    _write_json(manifest_path, manifest)
+
+    with pytest.raises(
+        sidecar.StorageSidecarError,
+        match="schema-v2 binding differs",
+    ):
+        _collect_fixture_run(root, plan_hash)
+
+
+def test_legacy_environment_v1_root_is_diagnostic_only(tmp_path: Path) -> None:
+    root, plan_hash = _build_run_root(
+        tmp_path,
+        legacy_environment_v1_diagnostic=True,
+    )
+    with pytest.raises(sidecar.StorageSidecarError, match="run manifest fields differ"):
+        _collect_fixture_run(root, plan_hash)
+
+    artifacts = _collect_fixture_run(
+        root,
+        plan_hash,
+        diagnostic_allow_legacy_environment_v1=True,
+    )
+    assert artifacts["attempt_count"] == 1
+
+
 def test_run_artifact_closure_rejects_resigned_nonapply_resolved_config(
     tmp_path: Path,
 ) -> None:
@@ -5032,6 +5154,12 @@ def test_live_completed_run_manifest_qlog_source_closure() -> None:
         expected_qlog_task_keys=os.environ[
             "SACF_STORAGE_SIDECAR_LIVE_RUN_QLOG_TASK_KEYS"
         ].split(","),
+        diagnostic_allow_legacy_environment_v1=(
+            os.environ.get(
+                "SACF_STORAGE_SIDECAR_LIVE_RUN_LEGACY_ENVIRONMENT_V1_DIAGNOSTIC"
+            )
+            == "1"
+        ),
     )
     assert artifacts["per_transfer"]["failed_count"] == 0
     assert artifacts["qlogs"]["count"] == int(
