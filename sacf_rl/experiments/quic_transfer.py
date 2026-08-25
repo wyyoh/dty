@@ -18,8 +18,9 @@ from aioquic.quic.logger import QuicLogger
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
 from sacf_rl.experiments.certificates import generate_localhost_certificate
 from sacf_rl.experiments.protocol_session import DecisionFunction, default_decision, receive_file_async, send_file_async
-from sacf_rl.experiments.telemetry_adapters import quic_cipher_suite, quic_read_only_snapshot
-from sacf_rl.experiments.tls_transfer import RealProtocolReport
+from sacf_rl.experiments.telemetry_adapters import quic_read_only_snapshot
+from sacf_rl.experiments.tls_transfer import DecisionSessionFactory, RealProtocolReport
+from sacf_rl.security import SecurityPolicy, TransportSecurityEvidence
 
 
 def _available_udp_port() -> int:
@@ -35,7 +36,9 @@ async def _run_quic(
     superblock_size: int,
     compression_levels: Mapping[int, int],
     file_key: bytes,
+    security_policy: SecurityPolicy,
     decision: DecisionFunction,
+    decision_session_factory: DecisionSessionFactory | None,
 ) -> RealProtocolReport:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     loop = asyncio.get_running_loop()
@@ -44,17 +47,23 @@ async def _run_quic(
     port = _available_udp_port()
     with tempfile.TemporaryDirectory(prefix="sacf-quic-", dir=artifact_dir) as certificate_dir:
         certificates = generate_localhost_certificate(certificate_dir)
-        server_configuration = QuicConfiguration(is_client=False, alpn_protocols=["sacf-rl/1"])
+        server_configuration = QuicConfiguration(is_client=False, alpn_protocols=["sacf-rl/2"])
         server_configuration.load_cert_chain(str(certificates.certificate), str(certificates.private_key))
 
         async def receiver(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
             try:
+                server_evidence = TransportSecurityEvidence.from_quic_stream(
+                    writer,
+                    endpoint_role="server",
+                )
                 result = await receive_file_async(
                     reader,
                     writer,
                     destination,
                     compression_levels=compression_levels,
                     file_key=file_key,
+                    security_policy=security_policy.for_receiving_endpoint(),
+                    transport_evidence=server_evidence,
                 )
                 if not result_future.done():
                     result_future.set_result(result)
@@ -75,10 +84,11 @@ async def _run_quic(
         )
         client_configuration = QuicConfiguration(
             is_client=True,
-            alpn_protocols=["sacf-rl/1"],
+            alpn_protocols=["sacf-rl/2"],
             quic_logger=client_logger,
         )
-        client_configuration.verify_mode = ssl.CERT_NONE
+        client_configuration.verify_mode = ssl.CERT_REQUIRED
+        client_configuration.load_verify_locations(cafile=str(certificates.certificate))
         client_configuration.server_name = "localhost"
         connect_started = time.perf_counter()
         try:
@@ -90,6 +100,19 @@ async def _run_quic(
             ) as protocol:
                 handshake_s = time.perf_counter() - connect_started
                 reader, writer = await protocol.create_stream()
+                security_evidence = TransportSecurityEvidence.from_quic_stream(
+                    writer,
+                    endpoint_role="client",
+                )
+                cipher_suite = security_evidence.cipher_suite
+                initial_metrics = quic_read_only_snapshot(protocol)
+                active_decision = decision
+                block_observer = None
+                if decision_session_factory is not None:
+                    active_decision, block_observer = decision_session_factory(
+                        security_evidence,
+                        initial_metrics,
+                    )
                 transfer_started = time.perf_counter()
                 sender = await send_file_async(
                     reader,
@@ -98,11 +121,14 @@ async def _run_quic(
                     superblock_size=superblock_size,
                     compression_levels=compression_levels,
                     file_key=file_key,
-                    decision=decision,
+                    security_policy=security_policy,
+                    transport_evidence=security_evidence,
+                    decision=active_decision,
+                    telemetry_probe=lambda: quic_read_only_snapshot(protocol),
+                    on_block_complete=block_observer,
                 )
                 elapsed_s = time.perf_counter() - transfer_started
                 raw_metrics = quic_read_only_snapshot(protocol)
-                cipher_suite = quic_cipher_suite(protocol) or "unknown"
                 server_result = await asyncio.wait_for(result_future, timeout=60)
                 if server_result != sender.result:
                     raise RuntimeError("QUIC sender and receiver results differ")
@@ -118,7 +144,7 @@ async def _run_quic(
         timestamp_s=elapsed_s,
         backend="quic_tls13",
         transport="quic_v1_tls13",
-        block_id=max(sender.blocks_sent - 1, 0),
+        block_id=sender.blocks_sent,
         file_size_bytes=source_size,
         bytes_sent=source_size,
         bytes_acked=source_size,
@@ -136,7 +162,7 @@ async def _run_quic(
     )
     return RealProtocolReport(
         transport="QUIC",
-        negotiated_protocol="QUICv1/TLS1.3",
+        negotiated_protocol=security_evidence.negotiated_protocol,
         cipher_suite=cipher_suite,
         elapsed_s=elapsed_s,
         handshake_s=handshake_s,
@@ -145,6 +171,8 @@ async def _run_quic(
         result=sender.result,
         telemetry=telemetry,
         raw_transport_metrics={str(key): value for key, value in raw_metrics.items()},
+        security_evidence=security_evidence,
+        block_records=sender.block_records,
         qlog_path=str(qlog_path),
     )
 
@@ -157,7 +185,9 @@ def run_quic_loopback_transfer(
     superblock_size: int,
     compression_levels: Mapping[int, int],
     file_key: bytes,
+    security_policy: SecurityPolicy,
     decision: DecisionFunction = default_decision,
+    decision_session_factory: DecisionSessionFactory | None = None,
 ) -> RealProtocolReport:
     """Synchronous entry point for one actual QUIC transfer."""
 
@@ -169,6 +199,8 @@ def run_quic_loopback_transfer(
             superblock_size,
             compression_levels,
             file_key,
+            security_policy,
             decision,
+            decision_session_factory,
         )
     )

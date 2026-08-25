@@ -7,12 +7,13 @@ import numpy as np
 import pytest
 
 from sacf_rl.control_plane.actions import ActionCodec
-from sacf_rl.control_plane.baselines import DecisionPolicy, load_baselines
+from sacf_rl.control_plane.baselines import ACFETeacherPolicy, DecisionPolicy, load_baselines
 from sacf_rl.control_plane.controller import ControllerMode, SafeController
-from sacf_rl.control_plane.risk import RiskConfig, RiskGuard
+from sacf_rl.control_plane.risk import BaselineReferenceTracker, RiskConfig, RiskGuard
 from sacf_rl.control_plane.safety import SafetyContext, SafetyShield
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
-from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
+from sacf_rl.data_plane.models import ApplicationCryptoProfile
+from sacf_rl.security import SecurityPolicy, TransportSecurityEvidence
 
 
 def telemetry(**overrides: object) -> TelemetrySnapshot:
@@ -43,8 +44,8 @@ def telemetry(**overrides: object) -> TelemetrySnapshot:
 def safety_context(codec: ActionCodec) -> SafetyContext:
     fallback = codec.encode(1, 65536, ApplicationCryptoProfile.AES_256_GCM)
     return SafetyContext(
-        required_security_level=3,
-        minimum_tag_bits=128,
+        security_policy=SecurityPolicy.application_only_test(),
+        transport_evidence=TransportSecurityEvidence.none("unit-test"),
         allowed_compression_ids=frozenset({0, 1, 2, 3}),
         at_superblock_boundary=True,
         proposed_key_epoch=0,
@@ -57,7 +58,6 @@ def safety_context(codec: ActionCodec) -> SafetyContext:
         current_action_id=fallback,
         fallback_action_id=fallback,
         real_experiment=True,
-        transport_profile=TransportSecurityProfile.TLS13,
     )
 
 
@@ -73,6 +73,19 @@ def test_all_baselines_return_legal_actions() -> None:
         action = policy.decide(telemetry(), mask, codec)
         assert codec.validate(action)
         assert mask[action]
+
+
+def test_acfe_teacher_does_not_apply_loss_again_to_measured_goodput() -> None:
+    codec = ActionCodec()
+    action = codec.decode(codec.encode(1, 65536, ApplicationCryptoProfile.AES_256_GCM))
+    teacher = ACFETeacherPolicy()
+    clean = teacher.predicted_cost(action, telemetry(goodput_bps=5_000_000.0, loss_rate=0.0))
+    lossy = teacher.predicted_cost(action, telemetry(goodput_bps=5_000_000.0, loss_rate=0.5))
+    assert lossy == pytest.approx(clean)
+
+    raw_clean = teacher.predicted_cost(action, telemetry(goodput_bps=None, loss_rate=0.0))
+    raw_lossy = teacher.predicted_cost(action, telemetry(goodput_bps=None, loss_rate=0.5))
+    assert raw_lossy > raw_clean
 
 
 def test_risk_guard_requires_two_low_goodput_windows_and_counter_deltas() -> None:
@@ -100,6 +113,19 @@ def test_risk_guard_requires_two_low_goodput_windows_and_counter_deltas() -> Non
         schema_valid=True, inference_ms=1, baseline_goodput_bps=None, ood_score=0, switches_last_8_blocks=0,
     )
     assert "transport_timeout_or_pto" not in repeated.reasons
+
+
+def test_baseline_ewma_requires_two_context_matched_samples_and_honors_age() -> None:
+    tracker = BaselineReferenceTracker(alpha=0.5, min_samples=2, max_age_blocks=2)
+    action = 7
+    first = telemetry(block_id=1, goodput_bps=4_000_000.0)
+    assert tracker.update(first, baseline_action_id=action, executed_action_id=action)
+    assert tracker.predict(first, action) is None
+    second = telemetry(block_id=2, goodput_bps=6_000_000.0)
+    assert tracker.update(second, baseline_action_id=action, executed_action_id=action)
+    assert tracker.predict(second, action) == pytest.approx(5_000_000.0)
+    assert tracker.describe(second, action)["samples"] == 2  # type: ignore[index]
+    assert tracker.predict(telemetry(block_id=5), action) is None
 
 
 def test_risk_guard_all_direct_triggers() -> None:
@@ -172,4 +198,3 @@ def test_rl_only_requires_explicit_test_scope() -> None:
     baseline = load_baselines(baseline_path(), codec)["FCST"]
     with pytest.raises(ValueError, match="test-only"):
         SafeController(codec, SafetyShield(codec), baseline, mode=ControllerMode.RL_ONLY)
-

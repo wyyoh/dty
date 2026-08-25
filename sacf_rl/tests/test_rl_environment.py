@@ -74,5 +74,5 @@ def test_loopback_backend_executes_real_byte_pipeline() -> None:
     _observation, _reward, terminated, _truncated, info = env.step(action)
     assert terminated
     assert info["snapshot"]["backend"] == "loopback_measured"
+    assert info["snapshot"]["block_id"] == 1
     assert info["security_violations"] == 0
-

@@ -13,7 +13,7 @@ from sacf_rl.common.config import ALLOWED_FRAGMENT_SIZES, ALLOWED_SUPERBLOCK_SIZ
 from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
 
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_CONTROL_MESSAGE = 64 * 1024
 MAX_FRAME_PAYLOAD = 8 * 1024 * 1024
 MAX_FILE_SIZE = 1 << 50
@@ -397,6 +397,77 @@ class ConfigAck:
 
 
 @dataclass(frozen=True, slots=True)
+class BlockReceipt:
+    """Receiver-confirmed completion evidence for one superblock.
+
+    The sender waits for this message before selecting the next action.  This
+    creates an observable superblock boundary for closed-loop policies.
+    ``processing_ns`` measures receiver-local decode, authentication,
+    validation, write and flush work after all protected frames have arrived;
+    it deliberately excludes network wait time.
+    """
+
+    TYPE: ClassVar[str] = "block_receipt"
+    FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "version", "file_id", "block_id", "config_version", "accepted",
+            "plain_bytes", "processing_ns", "block_sha256", "reason",
+        }
+    )
+
+    version: int
+    file_id: str
+    block_id: int
+    config_version: int
+    accepted: bool
+    plain_bytes: int
+    processing_ns: int
+    block_sha256: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        _strict_int(self.version, "version", PROTOCOL_VERSION, PROTOCOL_VERSION)
+        _file_id(self.file_id)
+        _strict_int(self.block_id, "block_id")
+        _strict_int(self.config_version, "config_version", 1)
+        _strict_bool(self.accepted, "accepted")
+        _strict_int(self.plain_bytes, "plain_bytes", 0, max(ALLOWED_SUPERBLOCK_SIZES))
+        _strict_int(self.processing_ns, "processing_ns")
+        _sha256(self.block_sha256, "block_sha256")
+        _strict_text(self.reason, "reason", 0, 256)
+        if self.accepted and self.reason:
+            raise ValueError("an accepted block receipt cannot contain a rejection reason")
+
+    def to_bytes(self) -> bytes:
+        return _canonical(self.TYPE, {
+            "version": self.version,
+            "file_id": self.file_id,
+            "block_id": self.block_id,
+            "config_version": self.config_version,
+            "accepted": self.accepted,
+            "plain_bytes": self.plain_bytes,
+            "processing_ns": self.processing_ns,
+            "block_sha256": self.block_sha256,
+            "reason": self.reason,
+        })
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "BlockReceipt":
+        raw = _decode(data, cls.TYPE, cls.FIELDS)
+        return cls(
+            version=_strict_int(raw["version"], "version", PROTOCOL_VERSION, PROTOCOL_VERSION),
+            file_id=_file_id(raw["file_id"]),
+            block_id=_strict_int(raw["block_id"], "block_id"),
+            config_version=_strict_int(raw["config_version"], "config_version", 1),
+            accepted=_strict_bool(raw["accepted"], "accepted"),
+            plain_bytes=_strict_int(raw["plain_bytes"], "plain_bytes"),
+            processing_ns=_strict_int(raw["processing_ns"], "processing_ns"),
+            block_sha256=_sha256(raw["block_sha256"], "block_sha256"),
+            reason=_strict_text(raw["reason"], "reason", 0, 256),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TransferResult:
     """End-to-end integrity and completion result."""
 
@@ -457,7 +528,7 @@ class TransferResult:
 class ProtectedFrame:
     """Strict length-prefixed envelope for a protected fragment."""
 
-    MAGIC: ClassVar[bytes] = b"SACF\x01"
+    MAGIC: ClassVar[bytes] = b"SACF\x02"
     PREFIX: ClassVar[struct.Struct] = struct.Struct(">IHHQ")
 
     header: FragmentHeader
@@ -501,4 +572,3 @@ class ProtectedFrame:
         offset += tag_length
         ciphertext = data[offset : offset + ciphertext_length]
         return cls(header=header, nonce=nonce, tag=tag, ciphertext=ciphertext)
-

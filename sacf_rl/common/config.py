@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
 import yaml
+
+if TYPE_CHECKING:
+    from sacf_rl.security import SecurityPolicy
 
 
 ALLOWED_FRAGMENT_SIZES = (4096, 16384, 65536, 262144, 1048576, 4194304)
@@ -22,9 +25,7 @@ class ProjectConfig:
     superblock_size: int
     fragment_sizes: tuple[int, ...]
     compression_levels: Mapping[int, int]
-    crypto_profiles: tuple[str, ...]
-    security_level: int
-    minimum_tag_bits: int
+    security_policy: SecurityPolicy
     decision_cooldown_blocks: int
     max_memory_mib: int
 
@@ -37,9 +38,7 @@ class ProjectConfig:
             "superblock_size": self.superblock_size,
             "fragment_sizes": list(self.fragment_sizes),
             "compression_levels": dict(self.compression_levels),
-            "crypto_profiles": list(self.crypto_profiles),
-            "security_level": self.security_level,
-            "minimum_tag_bits": self.minimum_tag_bits,
+            "security_policy": self.security_policy.to_dict(),
             "decision_cooldown_blocks": self.decision_cooldown_blocks,
             "max_memory_mib": self.max_memory_mib,
         }
@@ -55,7 +54,9 @@ def _require_int(raw: Mapping[str, Any], key: str, minimum: int = 0) -> int:
 def validate_project_config(raw: Mapping[str, Any]) -> ProjectConfig:
     """Validate external YAML before any transfer or training uses it."""
 
-    schema_version = _require_int(raw, "schema_version", 1)
+    source_schema_version = _require_int(raw, "schema_version", 1)
+    if source_schema_version not in (1, 2):
+        raise ValueError("schema_version must be 1 or 2")
     seed = _require_int(raw, "seed", 0)
     superblock_size = _require_int(raw, "superblock_size", 1)
     if superblock_size not in ALLOWED_SUPERBLOCK_SIZES:
@@ -77,20 +78,37 @@ def validate_project_config(raw: Mapping[str, Any]) -> ProjectConfig:
     if set(compression_levels) != {0, 1, 2, 3} or compression_levels[0] != 0:
         raise ValueError("compression_levels must define logical levels 0..3; level 0 is no compression")
 
-    crypto_raw = raw.get("crypto_profiles")
-    if not isinstance(crypto_raw, list) or not crypto_raw:
-        raise ValueError("crypto_profiles must be a non-empty list")
-    crypto_profiles = tuple(str(value).upper() for value in crypto_raw)
+    from sacf_rl.data_plane.models import ApplicationCryptoProfile
+    from sacf_rl.security import SecurityPolicy
+
+    if source_schema_version == 1:
+        crypto_raw = raw.get("crypto_profiles")
+        if not isinstance(crypto_raw, list) or not crypto_raw or not all(isinstance(value, str) for value in crypto_raw):
+            raise ValueError("crypto_profiles must be a non-empty string list")
+        if len(crypto_raw) != len(set(value.upper() for value in crypto_raw)):
+            raise ValueError("crypto_profiles contains duplicates")
+        try:
+            crypto_profiles = tuple(ApplicationCryptoProfile(value.upper()) for value in crypto_raw)
+        except ValueError as exc:
+            raise ValueError("crypto_profiles contains an unsupported profile") from exc
+        security_policy = SecurityPolicy.from_legacy_level(
+            _require_int(raw, "security_level", 0),
+            _require_int(raw, "minimum_tag_bits", 0),
+            crypto_profiles,
+        )
+    else:
+        policy_raw = raw.get("security_policy")
+        if not isinstance(policy_raw, Mapping):
+            raise ValueError("schema-v2 configuration requires security_policy mapping")
+        security_policy = SecurityPolicy.from_mapping(policy_raw)
 
     return ProjectConfig(
-        schema_version=schema_version,
+        schema_version=2,
         seed=seed,
         superblock_size=superblock_size,
         fragment_sizes=fragment_sizes,
         compression_levels=compression_levels,
-        crypto_profiles=crypto_profiles,
-        security_level=_require_int(raw, "security_level", 0),
-        minimum_tag_bits=_require_int(raw, "minimum_tag_bits", 0),
+        security_policy=security_policy,
         decision_cooldown_blocks=_require_int(raw, "decision_cooldown_blocks", 0),
         max_memory_mib=_require_int(raw, "max_memory_mib", 1),
     )
@@ -111,4 +129,3 @@ def load_project_config(path: str | Path | None = None) -> ProjectConfig:
     if not isinstance(raw, Mapping):
         raise ValueError(f"configuration root must be a mapping: {config_path}")
     return validate_project_config(raw)
-

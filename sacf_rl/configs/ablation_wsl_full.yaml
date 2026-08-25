@@ -1,0 +1,17 @@
+schema_version: 1
+campaign_id: sacf_rl_strict_ablation_full
+base_experiment_config: experiment_wsl_full.yaml
+variants:
+  - No-History
+  - No-Safety-Mask
+  - No-RiskGuard
+  - No-CQL
+  - Fixed-Fragment
+  - Fixed-Compression
+  - Fixed-Crypto
+  - No-content-feature
+  - No-protocol-telemetry
+fixed_fragment_size: 65536
+fixed_compression_id: 0
+fixed_crypto_profile: AES_256_GCM
+bootstrap_replicates: 2000

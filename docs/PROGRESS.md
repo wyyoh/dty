@@ -56,16 +56,14 @@
 
 ## Stage F — complete
 
-- Added a thread-safe bounded trajectory deque, cancellation-aware waits, and JSONL export.
-- Added a bounded single-request asynchronous learner that trains a real masked shadow BC candidate without blocking transfer threads.
-- Unsafe, invalid, hash-failed, or authentication-failed trajectories are refused for training.
-- Added an atomic relative-path candidate registry, safety/completion/median/p95 gate, explicit manual promotion, activation history, and guarded rollback.
-- Added a schema-validated shadow candidate inference adapter.
-- `python -m pytest -q`: 117 passed on 2026-07-29.
+- Added a thread-safe bounded store for V3 `(s,a,r,s',done,mask)` transitions, cancellation-aware waits, canonical reward validation, scenario evidence and JSONL import/export.
+- Added a bounded asynchronous masked-discrete-CQL learner. Reward and TD targets use only the action that actually ran; Shadow proposals remain separate audit fields.
+- Unsafe, invalid, hash-failed, authentication-failed, mixed-schema or mixed-normalization trajectories are refused for training.
+- Added an atomic relative-path candidate registry, paired-evidence safety/completion/median/p95 gate, full candidate-directory integrity checks, explicit manual promotion, activation history, guarded rollback and statistics-hash validation.
 
 ## Stage G — complete
 
-- Added strict smoke/full experiment YAML, ten method adapters, dynamic surrogate episodes, actual TLS/QUIC baseline rows, deterministic content generation, and explicit unsupported-combination skips.
+- Added strict smoke/full experiment YAML, eleven method adapters, dynamic surrogate episodes, actual TLS/QUIC baseline rows, deterministic content generation, and explicit unsupported-combination skips.
 - Added raw JSON events, per-block/per-transfer/summary CSV, resolved config, environment/model metadata, report, qlog, restored files, and SHA-256 artifact manifest.
 - Replaced the mojibake legacy README and removed the unsafe AES-as-SM4-fallback instruction.
 - Added `docs/PAPER_INNOVATION_MAP.md` linking three defensible innovations to code and evidence while preserving simulation/localhost/netem boundaries.
@@ -74,9 +72,23 @@
 - Stage-G smoke run `20260729T131748Z-4d641c38`: 22 transfer rows, 22 block rows, 0 skipped, 0 security violations, 0 illegal actions, 0 hash failures, and 0 authentication failures.
 - Every file listed in the smoke-run manifest rehashed successfully with zero mismatches.
 
+## Stage H — review remediation complete
+
+- Unified application and transport security as explicit capability vectors and routed CLI, loopback, experiment, TLS and QUIC checks through one validator.
+- Added verified handshake evidence, receiver-side pre-ACK validation and accepted-config-to-header binding.
+- Upgraded the application protocol to version 2 with receiver-confirmed `BlockReceipt` messages.
+- Added `PolicyRunner` to real TLS/QUIC transfers. Every next-block decision consumes the previous block's measured duration, receipt and protocol telemetry.
+- Added complete real-transition export, masked CQL candidate training, context-matched baseline EWMA and a fitted, hash-bound diagonal Mahalanobis OOD detector.
+- Randomized PPO training profiles, offsets, file sizes, content, host load and compute calibration; separated training/evaluation domains; froze fitted normalizers; grouped BC splits by profile/seed/episode.
+- Replaced the linear loss surrogate with an MSS packet-recovery model using seeded Gilbert–Elliott bursts, cwnd/RTT recovery and RTO/PTO costs. Logical fragments no longer determine congestion windows or transport retransmission units.
+- Added a privileged client/router/server Linux netem runner with bidirectional shaping, route/ping/qdisc validation, cross-process TLS/QUIC, per-block evidence and dry-run protection against false performance rows.
+- Added secure-random production keys and explicit deterministic-test-key provenance.
+- Base-install `doctor`, compile checks, TLS/QUIC closed-loop tests, Linux dry-run tests and the full suite passed on 2026-08-19.
+- The final test count is reported by the current `python -m pytest -q` run instead of being copied into this document.
+
 ## Remaining research execution outside the MVP
 
 - Run `experiment_full.yaml` with the prescribed repetitions before using its output in the paper.
-- Execute Linux namespace/netem TCP_INFO experiments on a suitable host; Windows capability detection correctly leaves these unavailable.
+- Execute the prepared Linux three-namespace netem matrix on a suitable privileged host; this Windows verification produced no Linux performance rows.
 - Integrate a vetted SM4-GCM library backend if that profile is required. It remains masked today.
 - Treat the 64-step policy and localhost timings as engineering smoke evidence. They are not formal performance claims.

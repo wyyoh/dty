@@ -9,7 +9,7 @@ from typing import BinaryIO
 
 MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 PREFIX = struct.Struct(">cQ")
-VALID_KINDS = frozenset({b"M", b"U", b"A", b"B", b"F", b"E", b"R"})
+VALID_KINDS = frozenset({b"M", b"U", b"A", b"B", b"F", b"K", b"E", b"R"})
 
 
 def _validate(kind: bytes, payload: bytes) -> None:
@@ -60,4 +60,3 @@ async def receive_async(reader: asyncio.StreamReader) -> tuple[bytes, bytes]:
     if kind not in VALID_KINDS or length > MAX_MESSAGE_BYTES:
         raise ValueError("invalid wire prefix")
     return kind, await reader.readexactly(length)
-

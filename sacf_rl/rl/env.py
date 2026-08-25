@@ -13,9 +13,11 @@ from sacf_rl.control_plane.actions import ActionCodec
 from sacf_rl.control_plane.safety import SafetyContext, SafetyShield
 from sacf_rl.control_plane.state import StateBuilder
 from sacf_rl.control_plane.telemetry import TelemetrySnapshot
-from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
-from sacf_rl.rl.backends import StepBackend, StepRequest, SurrogateBackend
+from sacf_rl.data_plane.models import ApplicationCryptoProfile
+from sacf_rl.rl.backends import ComputeCalibration, StepBackend, StepRequest, SurrogateBackend
 from sacf_rl.rl.network import NetworkProfile
+from sacf_rl.rl.scenarios import EpisodeScenario, ScenarioSampler
+from sacf_rl.security import SecurityPolicy, TransportSecurityEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,28 +45,51 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
         compressibility: float = 0.55,
         entropy_bits: float = 5.5,
         seed: int = 20260729,
+        episode_seed_stride: int = 1,
         reward_config: RewardConfig | None = None,
         backend: StepBackend | None = None,
         state_builder: StateBuilder | None = None,
         max_memory_mib: float = 256.0,
+        scenario_sampler: ScenarioSampler | None = None,
+        security_policy: SecurityPolicy | None = None,
+        transport_evidence: TransportSecurityEvidence | None = None,
     ) -> None:
         super().__init__()
         if file_size_bytes <= 0 or superblock_size not in (1048576, 2097152, 4194304, 8388608):
             raise ValueError("file_size_bytes must be positive and superblock_size must be 1/2/4/8 MiB")
         if not 0 <= compressibility <= 1 or not 0 <= entropy_bits <= 8:
             raise ValueError("content features outside valid ranges")
-        self.network_profile = network_profile
-        self.file_size_bytes = file_size_bytes
+        initial_scenario = None if scenario_sampler is None else scenario_sampler.sample(seed)
+        self.network_profile = network_profile if initial_scenario is None else initial_scenario.network_profile
+        self.file_size_bytes = file_size_bytes if initial_scenario is None else initial_scenario.file_size_bytes
         self.superblock_size = superblock_size
-        self.compressibility = compressibility
-        self.entropy_bits = entropy_bits
+        self.compressibility = compressibility if initial_scenario is None else initial_scenario.compressibility
+        self.entropy_bits = entropy_bits if initial_scenario is None else initial_scenario.entropy_bits
         self.base_seed = seed
+        if not isinstance(episode_seed_stride, int) or isinstance(episode_seed_stride, bool) or episode_seed_stride < 1:
+            raise ValueError("episode_seed_stride must be a positive integer")
+        self.episode_seed_stride = episode_seed_stride
         self.reward_config = reward_config or RewardConfig()
-        self.backend = backend or SurrogateBackend(network_profile)
+        if scenario_sampler is not None and backend is not None:
+            raise ValueError("scenario_sampler requires the surrogate backend managed by the environment")
+        self.backend = backend or SurrogateBackend(
+            self.network_profile,
+            transport_name=(
+                "simulated_reliable_stream"
+                if initial_scenario is None
+                else initial_scenario.transport
+            ),
+        )
         self.codec = ActionCodec()
         self.shield = SafetyShield(self.codec)
         self.state_builder = state_builder or StateBuilder(history_length=8)
         self.max_memory_mib = max_memory_mib
+        self.security_policy = security_policy or SecurityPolicy.application_only_test(
+            name="surrogate-application-only"
+        )
+        self.transport_evidence = transport_evidence or TransportSecurityEvidence.none(
+            "surrogate-no-transport-security"
+        )
         self.fallback_action_id = self.codec.encode(1, 65536, ApplicationCryptoProfile.AES_256_GCM)
         self.action_space = gym.spaces.Discrete(len(self.codec))
         self.observation_space = gym.spaces.Box(
@@ -74,6 +99,10 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             dtype=np.float32,
         )
         self._episode_seed = seed
+        self._reset_count = 0
+        self._scenario_sampler = scenario_sampler
+        self._scenario: EpisodeScenario | None = initial_scenario
+        self._profile_offset_s = 0.0 if initial_scenario is None else initial_scenario.profile_offset_s
         self._history: list[TelemetrySnapshot] = []
         self._current_action_id: int | None = None
         self._blocks_since_switch = 0
@@ -90,22 +119,29 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
         return math.ceil(self.file_size_bytes / self.superblock_size)
 
     def _initial_snapshot(self) -> TelemetrySnapshot:
-        conditions = self.network_profile.conditions_at(0)
         return TelemetrySnapshot(
             timestamp_s=0.0,
             backend=self.backend.name,
-            transport="simulated_reliable_stream" if self.backend.name == "surrogate" else "loopback_memory",
+            transport=(
+                getattr(self.backend, "transport_name", "simulated_reliable_stream")
+                if self.backend.name == "surrogate"
+                else "loopback_memory"
+            ),
             block_id=0,
             file_size_bytes=self.file_size_bytes,
             bytes_sent=0,
             bytes_acked=0,
-            bandwidth_estimate_bps=conditions.bandwidth_mbps * 1_000_000 if self.backend.name == "surrogate" else None,
-            srtt_ms=2 * conditions.delay_ms if self.backend.name == "surrogate" else None,
-            min_rtt_ms=2 * conditions.delay_ms if self.backend.name == "surrogate" else None,
-            rttvar_ms=conditions.jitter_ms if self.backend.name == "surrogate" else None,
-            loss_rate=conditions.loss_rate if self.backend.name == "surrogate" else None,
-            reorder_rate=conditions.reorder_rate if self.backend.name == "surrogate" else None,
-            duplicate_rate=conditions.duplicate_rate if self.backend.name == "surrogate" else None,
+            # Link-profile capacity is hidden simulator truth, not telemetry.
+            bandwidth_estimate_bps=None,
+            # No block has completed at reset.  Keeping all block-derived
+            # transport observations missing prevents simulator truth from
+            # creating a different cold-start mask than real endpoints.
+            srtt_ms=None,
+            min_rtt_ms=None,
+            rttvar_ms=None,
+            loss_rate=None,
+            reorder_rate=None,
+            duplicate_rate=None,
             content_entropy_bits=self.entropy_bits,
             compressibility=self.compressibility,
             current_compression_id=0,
@@ -117,8 +153,8 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
 
     def _safety_context(self) -> SafetyContext:
         return SafetyContext(
-            required_security_level=3,
-            minimum_tag_bits=128,
+            security_policy=self.security_policy,
+            transport_evidence=self.transport_evidence,
             allowed_compression_ids=frozenset({0, 1, 2, 3}),
             at_superblock_boundary=True,
             proposed_key_epoch=0,
@@ -131,7 +167,6 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             current_action_id=self._current_action_id,
             fallback_action_id=self.fallback_action_id,
             real_experiment=True,
-            transport_profile=TransportSecurityProfile.NONE,
             transport_profile_locked=True,
         )
 
@@ -157,7 +192,7 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
                 plain_bytes=plain_bytes,
                 cumulative_plain_bytes=self._bytes_complete,
                 file_size_bytes=self.file_size_bytes,
-                start_time_s=self._elapsed_s,
+                start_time_s=self._profile_offset_s + self._elapsed_s,
                 action=self.codec.decode(action_id),
                 switched=self._current_action_id is not None and action_id != self._current_action_id,
                 compressibility=self.compressibility,
@@ -173,7 +208,31 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
         options: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         super().reset(seed=seed)
-        self._episode_seed = self.base_seed if seed is None else seed
+        if seed is None:
+            self._episode_seed = self.base_seed + self._reset_count * self.episode_seed_stride
+            self._reset_count += 1
+        else:
+            self._episode_seed = seed
+            expected = self.base_seed + self._reset_count * self.episode_seed_stride
+            if seed == expected:
+                self._reset_count += 1
+        if self._scenario_sampler is not None:
+            scenario = self._scenario_sampler.sample(self._episode_seed)
+            self._scenario = scenario
+            self.network_profile = scenario.network_profile
+            self.file_size_bytes = scenario.file_size_bytes
+            self.compressibility = scenario.compressibility
+            self.entropy_bits = scenario.entropy_bits
+            self._profile_offset_s = scenario.profile_offset_s
+            self.backend = SurrogateBackend(
+                self.network_profile,
+                transport_name=scenario.transport,
+                compute_calibration=ComputeCalibration(
+                    cpu_load_fraction=scenario.cpu_load_fraction,
+                    compression_throughput_scale=scenario.compression_throughput_scale,
+                    crypto_throughput_scale=scenario.crypto_throughput_scale,
+                ),
+            )
         self._block_id = 0
         self._bytes_complete = 0
         self._elapsed_s = 0.0
@@ -187,6 +246,7 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             "state_schema_hash": self.state_builder.schema_hash,
             "network_profile": self.network_profile.name,
             "seed": self._episode_seed,
+            "scenario": None if self._scenario is None else self._scenario.to_dict(),
         }
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
@@ -206,7 +266,7 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
                 plain_bytes=plain_bytes,
                 cumulative_plain_bytes=self._bytes_complete,
                 file_size_bytes=self.file_size_bytes,
-                start_time_s=self._elapsed_s,
+                start_time_s=self._profile_offset_s + self._elapsed_s,
                 action=spec,
                 switched=switched,
                 compressibility=self.compressibility,
@@ -246,7 +306,12 @@ class SafeACFEnv(gym.Env[np.ndarray, int]):
             "wire_bytes": result.wire_bytes,
             "compressed_bytes": result.compressed_bytes,
             "duration_s": result.duration_s,
+            "simulator_audit_metrics": dict(result.simulator_audit_metrics),
             "elapsed_s": self._elapsed_s,
             "security_violations": 0,
+            "scenario_id": None if self._scenario is None else self._scenario.scenario_id,
+            "scenario": None if self._scenario is None else self._scenario.to_dict(),
+            "episode_seed": self._episode_seed,
+            "network_profile": self.network_profile.name,
         }
         return observation, reward, terminated, False, info

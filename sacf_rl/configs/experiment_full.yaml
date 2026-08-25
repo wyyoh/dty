@@ -1,17 +1,19 @@
 schema_version: 1
 run_id: auto
 seed: 20260729
+domain_label: held_out
 repetitions: 8
 superblock_size: 4194304
-file_sizes_mib: [1, 10, 100]
+file_sizes_mib: [2, 8, 12]
 data_types: [compressible, mixed, incompressible]
-network_profiles: [stable_good, stable_weak, bandwidth_drop, rtt_spike, burst_loss, recovery, mixed_mobile]
-methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, Shadow, Guarded, Oracle]
+network_profiles: [burst_loss, recovery, mixed_mobile]
+methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, OfflineQ, Shadow, Guarded, Oracle]
 surrogate: true
+key_mode: deterministic_test_only
 real_protocols:
   enabled: true
-  methods: [FCST, TTT, ACFE, BDP]
+  execution_scope: linux_netem
+  methods: [FCST, TTT, Sequential, ACFE, BDP, BC, OfflinePPO, OfflineQ, Shadow, Guarded]
   transports: [tls, quic]
-  file_sizes_mib: [1, 10, 100]
+  file_sizes_mib: [2, 8, 12]
   data_types: [compressible, mixed, incompressible]
-

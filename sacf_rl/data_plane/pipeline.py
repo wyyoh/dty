@@ -27,6 +27,7 @@ from sacf_rl.data_plane.protocol import (
     SuperBlockHeader,
     TransferResult,
 )
+from sacf_rl.security import SecurityPolicy, SecurityValidator, TransportSecurityEvidence
 
 
 DecisionFunction = Callable[[int, bytes], BlockConfig]
@@ -235,7 +236,9 @@ class LoopbackTransferEngine:
         *,
         superblock_size: int,
         compression_levels: Mapping[int, int],
+        security_policy: SecurityPolicy,
         transport_profile: TransportSecurityProfile = TransportSecurityProfile.NONE,
+        transport_evidence: TransportSecurityEvidence | None = None,
         real_experiment: bool = True,
     ) -> None:
         if superblock_size not in (1048576, 2097152, 4194304, 8388608):
@@ -243,6 +246,13 @@ class LoopbackTransferEngine:
         self.superblock_size = superblock_size
         self.compression_levels = dict(compression_levels)
         self.transport_profile = TransportSecurityProfile(transport_profile)
+        self.security_policy = security_policy
+        self.transport_evidence = transport_evidence or TransportSecurityEvidence.none("loopback")
+        if self.transport_evidence.profile is not self.transport_profile:
+            raise ValueError("transport_profile must match transport security evidence")
+        if self.transport_profile is not TransportSecurityProfile.NONE:
+            raise ValueError("loopback cannot claim evidence from a TLS/QUIC channel")
+        self.security_validator = SecurityValidator()
         self.real_experiment = real_experiment
 
     @staticmethod
@@ -273,6 +283,11 @@ class LoopbackTransferEngine:
             raise FileNotFoundError(source_path)
         if source_path.resolve() == destination_path.resolve():
             raise ValueError("source and destination must be different paths")
+        self.security_validator.require_transport(
+            policy=self.security_policy,
+            transport=self.transport_evidence,
+            real_experiment=self.real_experiment,
+        )
         file_size = source_path.stat().st_size
         if file_size > 1 << 50:
             raise ValueError("source exceeds protocol file-size limit")
@@ -307,6 +322,12 @@ class LoopbackTransferEngine:
                     config = choose(block_id, plaintext)
                     if not isinstance(config, BlockConfig):
                         raise TypeError("decision function must return BlockConfig")
+                    self.security_validator.require_config(
+                        config,
+                        policy=self.security_policy,
+                        transport=self.transport_evidence,
+                        real_experiment=self.real_experiment,
+                    )
                     if previous_config is not None:
                         if config.config_version < previous_config.config_version:
                             raise ValueError("config_version rolled back")
@@ -415,4 +436,3 @@ class LoopbackTransferEngine:
                 elapsed_s=elapsed,
             )
         return LoopbackTransferReport(manifest, result, tuple(metrics), elapsed)
-

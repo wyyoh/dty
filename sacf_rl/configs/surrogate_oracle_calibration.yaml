@@ -1,0 +1,84 @@
+schema_version: 1
+oracle_semantics: per_superblock_all_legal_action_preview_v1
+analysis_only: true
+future_real_network_access: false
+
+# The backend combines measured framing/recovery coefficients with explicit
+# analytical transport and content assumptions.  This label prevents the
+# evidence from being described as an end-to-end fitted real-protocol model.
+calibration_class: empirically_anchored_hybrid_surrogate
+transport_model_scope: protocol_agnostic_reliable_stream_stratified_by_planned_tls_or_quic_condition
+
+expected_legal_application_profiles:
+  - SM4_CBC_HMAC_SM3
+  - AES_256_GCM
+
+fragment_pipeline:
+  metadata_bytes: 480
+  dispatch_s: 0.0000009878545119760258
+  copy_bytes_per_s: 3748194375.6541944
+  wave_handoff_s: 0.0000009878545119760258
+  effective_depth_by_transport:
+    tls: 4
+    quic: 4
+
+compute_calibration:
+  cpu_load_fraction: 0.0
+  compression_throughput_scale: 1.0
+  crypto_throughput_scale: 1.0
+
+transport_model:
+  mss_bytes: 1400
+  initial_cwnd_packets: 10
+  maximum_cwnd_packets: 256
+  slow_start_threshold_packets: 64
+  minimum_rto_s: 0.2
+  maximum_rto_s: 60.0
+  maximum_rounds: 20000
+
+# These coefficients are implementation-bound model assumptions.  They are
+# included in the calibration hash and are not presented as measured facts.
+model_assumptions:
+  compression_ratio_gain_by_logical_level:
+    0: 0.0
+    1: 0.42
+    2: 0.60
+    3: 0.70
+  compression_ratio_floor: 0.025
+  compression_throughput_mib_s_by_logical_level:
+    0: infinite
+    1: 120.0
+    2: 60.0
+    3: 25.0
+  crypto_throughput_mib_s_by_profile:
+    NONE: infinite
+    SM4_CTR: 0.35
+    SM4_CBC: 0.22
+    SM4_CBC_HMAC_SM3: 0.20
+    SM4_GCM: 0.20
+    AES_256_GCM: 500.0
+    MOCK_AEAD: 1000.0
+  decompression_to_compression_time_factor: 0.45
+  crypto_encrypt_decrypt_time_symmetric: true
+  transport_difference_modelled: false
+  content_bytes_materialized: false
+  content_class_features_only: true
+
+calibration_evidence:
+  - path: results/route_b/calibration_protocol_final/calibration_profiles.json
+    canonical_sha256: d2c57c1fb9ed116e6f170fbb30ae542ee05d8fae3a10b758d57982da02e8bafa
+    role: measured_crypto_and_fragment_recovery_calibration_manifest
+  - path: results/route_b/calibration_protocol_final/mu_fit.json
+    canonical_sha256: baf759f5c038d877321910ecdff67f34f0755a187031e5a7438710214c6de4b8
+    role: measured_per_fragment_and_byte_copy_fit
+  - path: results/route_b/calibration_protocol_final/deff_selected.json
+    canonical_sha256: c379043a4c197cbf99faaa647c059f7da1da2806ab2b5227616078378830675f
+    role: measured_protocol_pipeline_depth_selection
+  - path: results/compression_corpus_calibration/compression_profiles.json
+    canonical_sha256: 6414d76dcdca8b0eb9b8fc22f4e82a1e16e9afb424d6fbec2a1c4df3f84cc903
+    role: compression_model_reference_corpus_not_exact_end_to_end_fit
+
+statistics:
+  bootstrap_samples: 2000
+  confidence_level: 0.95
+  bootstrap_seed: 20260729

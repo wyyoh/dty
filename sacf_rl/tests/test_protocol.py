@@ -6,6 +6,7 @@ import pytest
 
 from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
 from sacf_rl.data_plane.protocol import (
+    BlockReceipt,
     ConfigAck,
     ConfigUpdate,
     FileManifest,
@@ -28,6 +29,7 @@ def test_all_control_messages_round_trip_canonically() -> None:
         FragmentHeader(PROTOCOL_VERSION, FILE_ID, 0, 0, 1, 1, 0, 0, 4096, ApplicationCryptoProfile.AES_256_GCM, 10, 10, DIGEST),
         ConfigUpdate(PROTOCOL_VERSION, FILE_ID, 1, 0, 0, 4096, ApplicationCryptoProfile.AES_256_GCM, 0),
         ConfigAck(PROTOCOL_VERSION, FILE_ID, 1, 0, True, ""),
+        BlockReceipt(PROTOCOL_VERSION, FILE_ID, 0, 1, True, 10, 1234, DIGEST, ""),
         TransferResult(PROTOCOL_VERSION, FILE_ID, True, 10, 1, DIGEST, DIGEST, ""),
     ]
     for message in messages:
@@ -62,4 +64,3 @@ def test_protected_frame_rejects_truncation_and_trailing_data() -> None:
 def test_manifest_rejects_inconsistent_block_count() -> None:
     with pytest.raises(ValueError, match="block_count"):
         FileManifest(PROTOCOL_VERSION, FILE_ID, 1048577, 1048576, 1, DIGEST, TransportSecurityProfile.NONE)
-

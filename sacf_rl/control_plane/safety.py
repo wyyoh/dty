@@ -8,8 +8,8 @@ from typing import Mapping
 import numpy as np
 
 from sacf_rl.control_plane.actions import ActionCodec, ActionSpec
-from sacf_rl.data_plane.crypto import profile_availability
-from sacf_rl.data_plane.models import ApplicationCryptoProfile, TransportSecurityProfile
+from sacf_rl.data_plane.models import ApplicationCryptoProfile
+from sacf_rl.security import SecurityPolicy, SecurityValidator, TransportSecurityEvidence
 
 
 class NoLegalActionError(RuntimeError):
@@ -20,8 +20,8 @@ class NoLegalActionError(RuntimeError):
 class SafetyContext:
     """All non-learned facts required to prove one action feasible."""
 
-    required_security_level: int
-    minimum_tag_bits: int
+    security_policy: SecurityPolicy
+    transport_evidence: TransportSecurityEvidence
     allowed_compression_ids: frozenset[int]
     at_superblock_boundary: bool
     proposed_key_epoch: int
@@ -34,22 +34,20 @@ class SafetyContext:
     current_action_id: int | None
     fallback_action_id: int
     real_experiment: bool
-    transport_profile: TransportSecurityProfile
     transport_profile_locked: bool = True
     unavailable_profiles: frozenset[ApplicationCryptoProfile] = frozenset()
 
     def __post_init__(self) -> None:
-        if self.required_security_level not in (0, 1, 2, 3):
-            raise ValueError("required_security_level must be 0..3")
-        if self.minimum_tag_bits < 0:
-            raise ValueError("minimum_tag_bits must be non-negative")
+        if not isinstance(self.security_policy, SecurityPolicy):
+            raise TypeError("security_policy must be SecurityPolicy")
+        if not isinstance(self.transport_evidence, TransportSecurityEvidence):
+            raise TypeError("transport_evidence must be TransportSecurityEvidence")
         if not self.allowed_compression_ids or not self.allowed_compression_ids <= {0, 1, 2, 3}:
             raise ValueError("allowed_compression_ids must be a non-empty subset of 0..3")
         if min(self.proposed_key_epoch, self.current_key_epoch, self.cooldown_blocks, self.blocks_since_switch) < 0:
             raise ValueError("epoch and cooldown values must be non-negative")
         if self.max_memory_mib <= 0 or self.superblock_size <= 0:
             raise ValueError("memory and superblock size must be positive")
-        TransportSecurityProfile(self.transport_profile)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +69,6 @@ class MaskResult:
     used_emergency_fallback: bool
 
 
-def _security_rank(profile: ApplicationCryptoProfile) -> int:
-    if profile is ApplicationCryptoProfile.NONE:
-        return 0
-    status = profile_availability(profile)
-    return 3 if status.authenticated else 1
-
-
 class SafetyShield:
     """Apply twelve explicit conditions before every policy decision."""
 
@@ -85,6 +76,7 @@ class SafetyShield:
         "security_capability",
         "minimum_tag_bits",
         "runtime_backend",
+        "application_policy",
         "compression_policy",
         "superblock_boundary",
         "key_epoch_monotonic",
@@ -96,8 +88,9 @@ class SafetyShield:
         "action_schema",
     )
 
-    def __init__(self, codec: ActionCodec) -> None:
+    def __init__(self, codec: ActionCodec, validator: SecurityValidator | None = None) -> None:
         self.codec = codec
+        self.validator = validator or SecurityValidator()
 
     @staticmethod
     def estimate_memory_mib(action: ActionSpec, superblock_size: int) -> float:
@@ -119,17 +112,31 @@ class SafetyShield:
         if not self.codec.validate(action_id):
             return ActionSafety(action_id, False, ("action_schema",), float("inf"))
         action = self.codec.decode(action_id)
-        status = profile_availability(action.crypto_profile)
         memory = self.estimate_memory_mib(action, context.superblock_size)
         failed: list[str] = []
 
-        required_rank = 0 if context.required_security_level == 0 else 1 if context.required_security_level == 1 else 3
-        if _security_rank(action.crypto_profile) < required_rank:
+        security = self.validator.evaluate_profile(
+            action.crypto_profile,
+            policy=context.security_policy,
+            transport=context.transport_evidence,
+            real_experiment=context.real_experiment,
+            unavailable_profiles=context.unavailable_profiles,
+        )
+        capability_failures = {
+            failure for failure in security.failures
+            if (
+                failure.startswith("combined_")
+                or failure.startswith("application_") and failure != "application_profile_not_allowed"
+            )
+        }
+        if any(not failure.endswith("minimum_tag_bits") for failure in capability_failures):
             failed.append("security_capability")
-        if status.tag_bits < context.minimum_tag_bits:
+        if any(failure.endswith("minimum_tag_bits") for failure in security.failures):
             failed.append("minimum_tag_bits")
-        if not status.available or action.crypto_profile in context.unavailable_profiles:
+        if "runtime_backend" in security.failures:
             failed.append("runtime_backend")
+        if "application_profile_not_allowed" in security.failures:
+            failed.append("application_policy")
         if action.compression_id not in context.allowed_compression_ids:
             failed.append("compression_policy")
         if not context.at_superblock_boundary:
@@ -143,9 +150,13 @@ class SafetyShield:
             failed.append("switch_cooldown")
         if memory > context.max_memory_mib:
             failed.append("memory_budget")
-        if action.crypto_profile is ApplicationCryptoProfile.MOCK_AEAD and context.real_experiment:
+        if "mock_exclusion" in security.failures:
             failed.append("mock_exclusion")
-        if not context.transport_profile_locked:
+        if (
+            not context.transport_profile_locked
+            or "transport_profile_not_allowed" in security.failures
+            or "test_transport_evidence" in security.failures
+        ):
             failed.append("transport_scope")
         if not self.codec.validate(action_id):
             failed.append("action_schema")
@@ -176,4 +187,3 @@ class SafetyShield:
         if not evaluation.legal:
             raise ValueError(f"unsafe action {action_id}: {','.join(evaluation.failed_conditions)}")
         return self.codec.decode(action_id)
-
